@@ -1,0 +1,28 @@
+{
+  "server": {
+    "port": 8080,
+    "host": "0.0.0.0",
+    "publicUrl": "http://127.0.0.1:8080",
+    "maxBodyBytes": 2097152
+  },
+  "auth": {
+    "mode": "none"
+  },
+  "store": {
+    "dsn": "memory"
+  },
+  "limits": {
+    "concurrency": 4,
+    "maxQueued": 32,
+    "maxConcurrentRuns": 16
+  },
+  "agents": [
+    { "id": "report", "default": true },
+    { "id": "billing" }
+  ],
+  "intent": {
+    "enabled": true,
+    "maxClarifyTurns": 3,
+    "dispatchTimeoutMs": 20000
+  }
+}

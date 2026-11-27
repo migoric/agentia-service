@@ -1,0 +1,26 @@
+{
+  "server": {
+    "port": "${env:PORT}",
+    "host": "0.0.0.0",
+    "publicUrl": "${env:AGENTIA_PUBLIC_URL}",
+    "maxBodyBytes": 2097152
+  },
+  "auth": {
+    "mode": "apikey",
+    "apiKeys": [{ "key": "${env:AGENTIA_API_KEY}", "tenant": "default" }]
+  },
+  "store": {
+    "dsn": "${env:DATABASE_URL}"
+  },
+  "limits": {
+    "concurrency": 4,
+    "maxQueued": 32,
+    "maxConcurrentRuns": 16
+  },
+  "agents": [{ "id": "report", "default": true }, { "id": "billing" }],
+  "intent": {
+    "enabled": true,
+    "maxClarifyTurns": 3,
+    "dispatchTimeoutMs": 20000
+  }
+}

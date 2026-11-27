@@ -1,0 +1,353 @@
+/**
+ * A2A 路由：`/agents/<id>/a2a`（直连）与 `/a2a`（意图入口）。
+ *
+ * 两条路的**协议外壳完全一样**（同一套 JSON-RPC、同一套错误码、同一个 `authenticate`），
+ * 差别只在「谁来决定派给谁」。这是「A2A 不是鉴权后门」的结构保证：
+ * 新入口复用同一批函数，而不是复制一遍再补一行鉴权。
+ *
+ * 意图入口的返回值是 `Message` 而不是 `Task`（A2A 的 `message/send` 允许两者）：
+ * 意图层自己不产生任务，它产出的是一次派发的结果。客户端下一轮带同一个 `contextId`
+ * 回来，`gate` 会认出绑定并直接落到那个 agent —— 不需要把意图层伪装成一个 task。
+ */
+
+import type { TaskRecord, TraceSink } from '@migor/agentia';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { AgentEntry } from '../agents/registry.js';
+import type { Principal } from '../auth/principal.js';
+import { buildCapabilities } from '../intent/capability.js';
+import type { DispatchDeps } from '../intent/dispatch.js';
+import { decideRoute } from '../intent/gate.js';
+import { createRouterApp } from '../intent/router.js';
+import { subSessionIdOf } from '../intent/session.js';
+import type { A2AMessage } from '../protocols/a2a/map.js';
+import { agentMessage, messageText } from '../protocols/a2a/map.js';
+import type { A2ADeps } from '../protocols/a2a/methods.js';
+import {
+  handleMessageSend,
+  handleTasksCancel,
+  handleTasksGet,
+  newId,
+  parseMessage,
+  streamTaskUpdates,
+} from '../protocols/a2a/methods.js';
+import type { RpcId } from '../protocols/a2a/rpc.js';
+import {
+  asObject,
+  parseRpcRequest,
+  RpcError,
+  RpcErrorCode,
+  requireString,
+  rpcErr,
+  rpcOk,
+  toRpcError,
+} from '../protocols/a2a/rpc.js';
+import type { ServiceContext } from './context.js';
+import { dispatchTimeoutMs, intentEnabled, maxClarifyTurns } from './context.js';
+
+/** 在所有 runner 里找这个 taskId（任务 id 全局唯一，跨 agent 查一次即可） */
+async function findTask(
+  ctx: ServiceContext,
+  taskId: string,
+): Promise<{ entry: AgentEntry; rec: TaskRecord } | undefined> {
+  for (const entry of ctx.registry.list()) {
+    const rec = await entry.runner.poll(taskId);
+    if (rec) return { entry, rec };
+  }
+  return undefined;
+}
+
+function principalOf(req: FastifyRequest): Principal {
+  if (!req.principal) {
+    // 不该发生：auth 钩子先于所有路由。静默放行会变成鉴权后门。
+    throw new RpcError(RpcErrorCode.INVALID_REQUEST, '缺少身份');
+  }
+  return req.principal;
+}
+
+function entryFor(
+  ctx: ServiceContext,
+  explicitAgentId: string | undefined,
+  principal: Principal,
+): AgentEntry {
+  if (!explicitAgentId) return ctx.registry.defaultEntry();
+  const entry = ctx.registry.get(explicitAgentId);
+  if (!entry) {
+    throw new RpcError(RpcErrorCode.INVALID_PARAMS, `未知 agent：${explicitAgentId}`);
+  }
+  if (principal.agentIds && !principal.agentIds.includes(entry.id)) {
+    // 凭据能访问的范围比 agent 存在性更严：越权与不存在**回同一个码**，
+    // 免得调用方能枚举「哪些 agent 存在」
+    throw new RpcError(RpcErrorCode.INVALID_PARAMS, `未知 agent：${explicitAgentId}`);
+  }
+  return entry;
+}
+
+function depsOf(ctx: ServiceContext, entry: AgentEntry, principal: Principal): A2ADeps {
+  return {
+    entry,
+    stores: ctx.stores,
+    principal,
+    waitTimeoutMs: dispatchTimeoutMs(ctx.config),
+  };
+}
+
+/** 意图入口：判定 → 直连或进意图层 */
+async function intentSend(
+  ctx: ServiceContext,
+  principal: Principal,
+  params: unknown,
+): Promise<{ result: unknown; action: string; contextId: string }> {
+  const p = asObject(params ?? {}, 'params');
+  const message = parseMessage(p.message);
+  const text = messageText(message).trim();
+  if (text.length === 0) {
+    throw new RpcError(RpcErrorCode.INVALID_PARAMS, 'message 里没有文本内容');
+  }
+  const contextId = message.contextId ?? newId('ctx');
+  const candidates = ctx.registry.list();
+
+  const decision = intentEnabled(ctx.config)
+    ? await decideRoute(
+        {
+          candidates,
+          store: ctx.stores.intentStore,
+          maxClarifyTurns: maxClarifyTurns(ctx.config),
+        },
+        { contextId },
+      )
+    : { kind: 'direct' as const, entry: ctx.registry.defaultEntry(), reason: 'single' as const };
+
+  if (decision.kind === 'direct') {
+    // 绑定/单候选/未启用意图层：走同一条 A2A 发送路径（不要另写一份提交逻辑）
+    const sent = await handleMessageSend(depsOf(ctx, decision.entry, principal), {
+      ...p,
+      message: { ...message, contextId },
+    });
+    return { result: sent.task, action: `direct:${decision.reason}`, contextId };
+  }
+
+  const binding = await ctx.stores.intentStore.get(contextId);
+  const turnSeq = (binding?.turnSeq ?? 0) + 1;
+  const capabilities = buildCapabilities(candidates);
+
+  const deps: DispatchDeps = {
+    baseUrl: ctx.config.server.publicUrl,
+    internalToken: ctx.internalToken,
+    tenant: principal.tenant,
+    contextId,
+    turnSeq,
+    capabilities,
+    timeoutMs: dispatchTimeoutMs(ctx.config),
+    queue: ctx.queue,
+    onDispatched: async ({ agentId, taskId }) => {
+      await ctx.stores.intentStore.put({
+        contextId,
+        agentId,
+        subSessionId: subSessionIdOf(contextId, agentId),
+        lastTaskId: taskId,
+        turnSeq,
+        updatedAt: Date.now(),
+      });
+    },
+  };
+
+  // 路由决策要能事后审（判据 25）：把 `intent.route` 作为**事件**写进 router run 的根 span。
+  // 放在这个 decorator 里而不是埋进 dispatch 工具：决策发生在工具调用之前，
+  // 挂到工具上一次「决定不派发」的 run 就没有这个事件了。
+  const annotator: TraceSink = {
+    export(trace) {
+      const root = trace.spans.find((sp) => sp.spanId === trace.rootSpanId);
+      root?.events.push({
+        time: Date.now(),
+        name: 'intent.route',
+        body: {
+          chosen: '(由 dispatch 决定)',
+          candidates: capabilities.map((c) => c.id),
+          reason: 'intent',
+        },
+      });
+    },
+  };
+
+  const app = createRouterApp({
+    deps,
+    maxClarifyTurns: maxClarifyTurns(ctx.config),
+    // 顺序有意义：decorator 先跑，后续 sink 拿到的才是带 `intent.route` 的同一份 trace
+    sinks: [annotator, ...ctx.sinks],
+  });
+
+  const outcome = await app.run([{ role: 'user', content: text }], {
+    labels: {
+      tenant: principal.tenant,
+      agent: 'intent-router',
+      turnSeq: String(turnSeq),
+      via: principal.via,
+    },
+  });
+
+  // 意图层不产生 task：它产出的是一次派发的结果，作为 Message 返回（A2A 允许）
+  const replyMsg: A2AMessage = agentMessage(outcome.result.finalText || '（调度器没有产出内容）', {
+    contextId,
+  });
+  return {
+    result: replyMsg,
+    action: `intent:${outcome.result.stopReason}`,
+    contextId,
+  };
+}
+
+export function registerA2ARoutes(app: FastifyInstance, ctx: ServiceContext): void {
+  async function rpc(req: FastifyRequest, reply: FastifyReply, explicitAgentId?: string) {
+    const body = req.body;
+    let rpcId: RpcId = null;
+    try {
+      const parsed = parseRpcRequest(body);
+      rpcId = parsed.id;
+      const principal = principalOf(req);
+
+      if (parsed.method === 'message/stream') {
+        await handleStream(ctx, reply, principal, parsed.params, explicitAgentId);
+        return;
+      }
+
+      let result: unknown;
+      switch (parsed.method) {
+        case 'message/send': {
+          if (explicitAgentId) {
+            const entry = entryFor(ctx, explicitAgentId, principal);
+            const sent = await handleMessageSend(depsOf(ctx, entry, principal), parsed.params);
+            result = sent.task;
+            req.log.info({ agent: entry.id, action: sent.action }, 'a2a message/send');
+          } else {
+            const sent = await intentSend(ctx, principal, parsed.params);
+            result = sent.result;
+            req.log.info({ action: sent.action }, 'a2a message/send (intent entry)');
+          }
+          break;
+        }
+        case 'tasks/get': {
+          const args = asObject(parsed.params ?? {}, 'params');
+          const id = requireString(args.id, 'params.id');
+          if (explicitAgentId) {
+            const entry = entryFor(ctx, explicitAgentId, principal);
+            result = await handleTasksGet(depsOf(ctx, entry, principal), parsed.params);
+          } else {
+            const found = await findTask(ctx, id);
+            if (!found) throw new RpcError(RpcErrorCode.TASK_NOT_FOUND, `任务不存在：${id}`);
+            result = await handleTasksGet(depsOf(ctx, found.entry, principal), parsed.params);
+          }
+          break;
+        }
+        case 'tasks/cancel': {
+          const args = asObject(parsed.params ?? {}, 'params');
+          const id = requireString(args.id, 'params.id');
+          if (explicitAgentId) {
+            const entry = entryFor(ctx, explicitAgentId, principal);
+            result = await handleTasksCancel(depsOf(ctx, entry, principal), parsed.params);
+          } else {
+            const found = await findTask(ctx, id);
+            if (!found) throw new RpcError(RpcErrorCode.TASK_NOT_FOUND, `任务不存在：${id}`);
+            result = await handleTasksCancel(depsOf(ctx, found.entry, principal), parsed.params);
+          }
+          break;
+        }
+        default:
+          throw new RpcError(
+            RpcErrorCode.METHOD_NOT_FOUND,
+            `不支持的方法：${parsed.method}（v1 只有 message/send、message/stream、tasks/get、tasks/cancel）`,
+          );
+      }
+
+      return reply.send(rpcOk(rpcId, result));
+    } catch (err) {
+      const e = toRpcError(err);
+      if (e.code === RpcErrorCode.INTERNAL_ERROR) req.log.error({ err }, 'a2a 内部错误');
+      return reply.status(200).send(rpcErr(rpcId, e.code, e.message, e.data));
+    }
+  }
+
+  async function handleStream(
+    ctx2: ServiceContext,
+    reply: FastifyReply,
+    principal: Principal,
+    params: unknown,
+    explicitAgentId: string | undefined,
+  ): Promise<void> {
+    const p = asObject(params ?? {}, 'params');
+    const message = parseMessage(p.message);
+    const contextId = message.contextId ?? newId('ctx');
+
+    // 先 head 再写：hijack 之后 Fastify 不再碰这个响应
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      // 反代（nginx）会缓冲 SSE：这个头是给它看的
+      'x-accel-buffering': 'no',
+    });
+    const frame = (payload: unknown): void => {
+      raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+    const abort = new AbortController();
+    raw.on('close', () => abort.abort());
+
+    try {
+      if (!explicitAgentId && intentEnabled(ctx2.config)) {
+        // 意图入口的流：调度是一次性动作，没有可订阅的任务 ⇒ 跑完发一帧收口
+        const sent = await intentSend(ctx2, principal, params);
+        frame(rpcOk(null, { kind: 'artifact-update', ...artifactOf(sent.result) }));
+        return;
+      }
+      const entry = entryFor(ctx2, explicitAgentId, principal);
+      const deps = depsOf(ctx2, entry, principal);
+      const sent = await handleMessageSend(deps, {
+        ...p,
+        message: { ...message, contextId },
+        configuration: { blocking: false },
+      });
+      frame(rpcOk(null, sent.task));
+      await streamTaskUpdates(
+        deps,
+        sent.task.id,
+        sent.task.contextId,
+        (evt) => frame(rpcOk(null, evt)),
+        { signal: abort.signal },
+      );
+    } catch (err) {
+      frame(rpcErr(null, ...(Object.values(toRpcError(err)) as [number, string])));
+    } finally {
+      raw.end();
+    }
+  }
+
+  app.post('/a2a', (req, reply) => rpc(req, reply));
+  app.post('/agents/:id/a2a', (req, reply) => {
+    const { id } = req.params as { id: string };
+    return rpc(req, reply, id);
+  });
+}
+
+function artifactOf(result: unknown): Record<string, unknown> {
+  if (result !== null && typeof result === 'object' && 'parts' in result) {
+    const msg = result as A2AMessage;
+    const text = messageText(msg);
+    return {
+      taskId: 'intent',
+      contextId: msg.contextId ?? 'unknown',
+      artifact: { artifactId: 'intent-final', name: 'final', parts: [{ kind: 'text', text }] },
+      lastChunk: true,
+    };
+  }
+  return {
+    taskId: 'intent',
+    contextId: 'unknown',
+    artifact: {
+      artifactId: 'intent-final',
+      name: 'final',
+      parts: [{ kind: 'text', text: JSON.stringify(result) }],
+    },
+    lastChunk: true,
+  };
+}

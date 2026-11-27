@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+
+# 本地配置：真实凭据绝不进库（示例配置请提交 service.example.json）
+service.local.json
+.env
+.env.*
+
+*.log
+.DS_Store

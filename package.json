@@ -1,0 +1,43 @@
+{
+  "name": "@migor/agentia-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "多 agent 业务宿主：租户 / 鉴权 / A2A / OpenAI 兼容 / 意图路由，跑在 @migor/agentia 之上",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./dist/main.js",
+  "bin": {
+    "agentia-service": "./dist/main.js"
+  },
+  "files": [
+    "dist",
+    "deploy",
+    "service.example.json",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/main.ts",
+    "start": "node dist/main.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "test": "node --import tsx --test 'tests/**/*.test.ts'",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build"
+  },
+  "dependencies": {
+    "@migor/agentia": "^0.10.16",
+    "@migor/agentia-pg": "^0.10.16",
+    "fastify": "^5.6.1",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.2.5",
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

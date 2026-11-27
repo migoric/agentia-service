@@ -1,0 +1,397 @@
+/**
+ * 装配清单（`service.json`）的加载与校验。
+ *
+ * 一句话边界（ADR D8）：
+ *
+ *   **装配是数据，逻辑是代码。**
+ *
+ * 这份配置能说的只有「装什么」——哪些 agent、用哪个模型端点、配额多严、鉴权用哪档。
+ * 它**不能**说「什么时候做什么」：出现 `when` / `if` / `steps` / `onError` 这类键就拒载。
+ *
+ * 为什么必须机械拒绝而不是「文档里劝一句」：配置化编排一旦开口，每个新增键都是一个
+ * 新的失败模式，而它不像代码那样有类型检查与测试。把逻辑挪进配置等于把编译器该报的错
+ * 推迟到运行时 —— 与「稳定运行」直接冲突，不是权衡关系。
+ *
+ * agent 的 prompt 与工具**不在**这里，在 `src/agents/`（代码）。配置只做选择与参数。
+ */
+
+import { readFile } from 'node:fs/promises';
+
+/** 出现即拒的键：它们是「逻辑」的语法标记，不是装配。 */
+const LOGIC_KEYS = new Set([
+  'when',
+  'if',
+  'then',
+  'else',
+  'steps',
+  'onError',
+  'onSuccess',
+  'switch',
+  'loop',
+  'forEach',
+  'retry',
+  'fallback',
+]);
+
+export interface AgentSelection {
+  /** agent id，必须与 `src/agents/manifest.ts` 里注册的键对上 */
+  id: string;
+  /** 未显式指定 agent 的请求走它；有且只能有一个 */
+  default?: boolean;
+  /** 覆盖 manifest 里的默认模型名 */
+  model?: string;
+  maxCostUsd?: number;
+  maxTotalTokens?: number;
+  /** 缺省 true；false = 留在 manifest 里但不对外暴露（灰度 / 下线用） */
+  enabled?: boolean;
+}
+
+export interface ApiKeyEntry {
+  /** 明文 key。生产建议用环境变量替换：`"${env:ACME_KEY}"` */
+  key: string;
+  tenant: string;
+  /** 该 key 能访问的 agent id；缺省 = 全部 */
+  agentIds?: string[];
+  roles?: string[];
+}
+
+export interface AuthConfig {
+  mode: 'none' | 'apikey' | 'jwt';
+  apiKeys?: ApiKeyEntry[];
+  jwt?: {
+    issuer: string;
+    audience: string;
+    /** JWKS 端点（优先）或内联 JWKS */
+    jwksUrl?: string;
+    jwks?: JsonWebKeySet;
+    /** 从 claims 里取租户的字段名，缺省 `tenant` */
+    tenantClaim?: string;
+    /** 从 claims 里取可用 agent 列表的字段名，缺省 `agents` */
+    agentsClaim?: string;
+    /** 允许的签名算法，缺省 RS256 / ES256 */
+    algorithms?: string[];
+  };
+}
+
+/**
+ * 最小 JWK 形状。刻意不用 DOM 的 `JsonWebKey`：它在 Node 的类型里挂在 `webcrypto`
+ * 命名空间下，而我们要的结构面只有几个字段 —— 自己声明一份反而更稳（不随 @types/node 变）。
+ */
+export interface Jwk {
+  kty: string;
+  kid?: string;
+  use?: string;
+  alg?: string;
+  /** RSA 公钥 */
+  n?: string;
+  e?: string;
+  /** EC 公钥 */
+  crv?: string;
+  x?: string;
+  y?: string;
+}
+
+export interface JsonWebKeySet {
+  keys: Jwk[];
+}
+
+export interface IntentConfig {
+  /** 关闭后所有请求必须显式指定 agent（或落 default） */
+  enabled?: boolean;
+  /** 意图层 agent 的 id（在 manifest 里得有一个） */
+  agentId?: string;
+  /** 澄清硬上限；超过就给候选列表不再猜 */
+  maxClarifyTurns?: number;
+  /** 子 agent 派发的默认预算（毫秒）。实际会与工具预算取更小者 */
+  dispatchTimeoutMs?: number;
+}
+
+export interface ServiceConfig {
+  server: {
+    port: number;
+    host: string;
+    /** 对外可达地址，写进 agent-card 的 `url` */
+    publicUrl: string;
+    maxBodyBytes?: number;
+  };
+  auth: AuthConfig;
+  store: {
+    /** PG DSN；`"memory"` = 不落库（仅本地跑通，重启丢任务） */
+    dsn: string;
+    sessionTable?: string;
+  };
+  limits?: {
+    maxConcurrentRuns?: number;
+    concurrency?: number;
+    maxQueued?: number;
+  };
+  agents: AgentSelection[];
+  intent?: IntentConfig;
+}
+
+export class ConfigError extends Error {
+  override readonly name = 'ConfigError';
+}
+
+/** `"${env:NAME}"` → `process.env.NAME`（没设就是空串，交给后续校验报错） */
+export function expandEnv(value: string): string {
+  return value.replace(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name: string) => {
+    const v = process.env[name];
+    if (v === undefined) {
+      throw new ConfigError(`配置引用了环境变量 ${name}，但它没有值`);
+    }
+    return v;
+  });
+}
+
+function walk(value: unknown, path: string): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => {
+      walk(item, `${path}[${i}]`);
+    });
+    return;
+  }
+  if (value === null || typeof value !== 'object') return;
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (LOGIC_KEYS.has(k)) {
+      throw new ConfigError(
+        `配置里出现 "${k}"（位置 ${path || '<root>'}）—— 这是逻辑，不是装配。` +
+          '编排、条件分支、重试策略都要写成代码（ADR D8）：配置里出现它们，' +
+          '等于把编译器该报的错推迟到运行时。',
+      );
+    }
+    walk(v, path ? `${path}.${k}` : k);
+  }
+}
+
+/**
+ * 把配置对象校验成 `ServiceConfig`。抛 `ConfigError`，错误信息带位置。
+ *
+ * 这里刻意**不**用 JSON Schema：需要的是「出错时说清哪一行、为什么」，
+ * 以及那条逻辑键扫描——JSON Schema 两者都做不好。
+ */
+export function parseConfig(raw: unknown): ServiceConfig {
+  if (raw === null || typeof raw !== 'object') {
+    throw new ConfigError('配置必须是一个 JSON 对象');
+  }
+  walk(raw, '');
+
+  const o = raw as Record<string, unknown>;
+  const server = o.server as Record<string, unknown> | undefined;
+  if (!server) throw new ConfigError('缺少 server 段');
+
+  // 端口允许用 `"${env:PORT}"`：容器编排里 PORT 是事实标准，写死端口会让
+  // 「同一镜像在同一台宿主上换端口」只能靠改配置（于是配置文件和镜像不一致）。
+  const rawPort = server.port;
+  const port = typeof rawPort === 'string' ? Number(expandEnv(rawPort)) : rawPort;
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new ConfigError(`server.port 必须是 1..65535 的整数，收到 ${String(rawPort)}`);
+  }
+  const host = server.host;
+  if (typeof host !== 'string' || host.length === 0) {
+    throw new ConfigError('server.host 必须是非空字符串');
+  }
+  const publicUrl =
+    typeof server.publicUrl === 'string' ? expandEnv(server.publicUrl) : `http://${host}:${port}`;
+  if (typeof publicUrl !== 'string' || !/^https?:\/\//.test(publicUrl)) {
+    // 走到这里 publicUrl 已经是展开后的值（可能是空串：引用的 env 没设）
+    throw new ConfigError(`server.publicUrl 必须是 http(s) 地址，收到 ${String(publicUrl)}`);
+  }
+
+  const agentsRaw = o.agents;
+  if (!Array.isArray(agentsRaw) || agentsRaw.length === 0) {
+    throw new ConfigError('agents 必须是非空数组（至少要装一个 agent）');
+  }
+  const agents: AgentSelection[] = agentsRaw.map((item, i) => {
+    if (item === null || typeof item !== 'object') {
+      throw new ConfigError(`agents[${i}] 必须是对象`);
+    }
+    const a = item as Record<string, unknown>;
+    if (typeof a.id !== 'string' || a.id.length === 0) {
+      throw new ConfigError(`agents[${i}].id 必须是非空字符串`);
+    }
+    const sel: AgentSelection = { id: a.id };
+    if (typeof a.default === 'boolean') sel.default = a.default;
+    if (typeof a.model === 'string') sel.model = a.model;
+    if (typeof a.maxCostUsd === 'number') sel.maxCostUsd = a.maxCostUsd;
+    if (typeof a.maxTotalTokens === 'number') sel.maxTotalTokens = a.maxTotalTokens;
+    if (typeof a.enabled === 'boolean') sel.enabled = a.enabled;
+    return sel;
+  });
+
+  const ids = new Set<string>();
+  for (const a of agents) {
+    if (ids.has(a.id)) throw new ConfigError(`agents 里有重复 id：${a.id}`);
+    ids.add(a.id);
+  }
+  const defaults = agents.filter((a) => a.default === true);
+  if (defaults.length > 1) {
+    throw new ConfigError(
+      `agents 里标了 ${defaults.length} 个 default（${defaults.map((a) => a.id).join(', ')}）—— 只能有一个`,
+    );
+  }
+
+  const store = o.store as Record<string, unknown> | undefined;
+  const rawDsn = store?.dsn;
+  if (typeof rawDsn !== 'string' || rawDsn.length === 0) {
+    throw new ConfigError('store.dsn 必须是非空字符串（PG 连接串，或 "memory"）');
+  }
+  // 容器里 DSN 只可能来自环境变量（口令不该进镜像）。`memory` 原样保留。
+  const dsn = rawDsn === 'memory' ? rawDsn : expandEnv(rawDsn);
+
+  const auth = parseAuth(o.auth);
+  const intent = parseIntent(o.intent, ids);
+
+  const limitsRaw = (o.limits ?? {}) as Record<string, unknown>;
+  const limits: ServiceConfig['limits'] = {};
+  for (const key of ['maxConcurrentRuns', 'concurrency', 'maxQueued'] as const) {
+    const v = limitsRaw[key];
+    if (v === undefined) continue;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+      throw new ConfigError(`limits.${key} 必须是 ≥ 0 的整数，收到 ${String(v)}`);
+    }
+    limits[key] = v;
+  }
+
+  const maxBodyBytes = server.maxBodyBytes;
+  if (maxBodyBytes !== undefined && (typeof maxBodyBytes !== 'number' || maxBodyBytes <= 0)) {
+    throw new ConfigError(`server.maxBodyBytes 必须是正数，收到 ${String(maxBodyBytes)}`);
+  }
+
+  return {
+    server: {
+      port,
+      host,
+      publicUrl,
+      ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
+    },
+    auth,
+    store: {
+      dsn,
+      ...(typeof store?.sessionTable === 'string' ? { sessionTable: store.sessionTable } : {}),
+    },
+    ...(Object.keys(limits).length > 0 ? { limits } : {}),
+    agents,
+    ...(intent ? { intent } : {}),
+  };
+}
+
+function parseAuth(raw: unknown): AuthConfig {
+  if (raw === undefined) return { mode: 'none' };
+  if (raw === null || typeof raw !== 'object') throw new ConfigError('auth 必须是对象');
+  const a = raw as Record<string, unknown>;
+  const mode = a.mode;
+  if (mode !== 'none' && mode !== 'apikey' && mode !== 'jwt') {
+    throw new ConfigError(`auth.mode 必须是 none / apikey / jwt，收到 ${String(mode)}`);
+  }
+  if (mode === 'none') return { mode };
+
+  if (mode === 'apikey') {
+    const keys = a.apiKeys;
+    if (!Array.isArray(keys) || keys.length === 0) {
+      throw new ConfigError('auth.mode=apikey 时必须给 auth.apiKeys（非空数组）');
+    }
+    const apiKeys: ApiKeyEntry[] = keys.map((item, i) => {
+      if (item === null || typeof item !== 'object') {
+        throw new ConfigError(`auth.apiKeys[${i}] 必须是对象`);
+      }
+      const k = item as Record<string, unknown>;
+      if (typeof k.key !== 'string' || k.key.length < 8) {
+        throw new ConfigError(`auth.apiKeys[${i}].key 必须是 ≥ 8 字符的字符串`);
+      }
+      if (typeof k.tenant !== 'string' || k.tenant.length === 0) {
+        throw new ConfigError(`auth.apiKeys[${i}].tenant 必须是非空字符串`);
+      }
+      const entry: ApiKeyEntry = { key: expandEnv(k.key), tenant: expandEnv(k.tenant) };
+      if (Array.isArray(k.agentIds)) entry.agentIds = k.agentIds.map((x) => String(x));
+      if (Array.isArray(k.roles)) entry.roles = k.roles.map((x) => String(x));
+      return entry;
+    });
+    const seen = new Set<string>();
+    for (const k of apiKeys) {
+      if (seen.has(k.key)) throw new ConfigError('auth.apiKeys 里有重复的 key');
+      seen.add(k.key);
+    }
+    return { mode, apiKeys };
+  }
+
+  const jwt = a.jwt;
+  if (jwt === null || typeof jwt !== 'object') {
+    throw new ConfigError('auth.mode=jwt 时必须给 auth.jwt');
+  }
+  const j = jwt as Record<string, unknown>;
+  if (typeof j.issuer !== 'string' || j.issuer.length === 0) {
+    throw new ConfigError('auth.jwt.issuer 必须是非空字符串');
+  }
+  if (typeof j.audience !== 'string' || j.audience.length === 0) {
+    throw new ConfigError('auth.jwt.audience 必须是非空字符串');
+  }
+  if (j.jwksUrl === undefined && j.jwks === undefined) {
+    throw new ConfigError('auth.jwt 需要 jwksUrl 或内联 jwks 之一');
+  }
+  const out: AuthConfig = {
+    mode,
+    jwt: {
+      issuer: j.issuer,
+      audience: j.audience,
+      ...(typeof j.jwksUrl === 'string' ? { jwksUrl: j.jwksUrl } : {}),
+      ...(j.jwks ? { jwks: j.jwks as JsonWebKeySet } : {}),
+      ...(typeof j.tenantClaim === 'string' ? { tenantClaim: j.tenantClaim } : {}),
+      ...(typeof j.agentsClaim === 'string' ? { agentsClaim: j.agentsClaim } : {}),
+      ...(Array.isArray(j.algorithms) ? { algorithms: j.algorithms.map((x) => String(x)) } : {}),
+    },
+  };
+  return out;
+}
+
+function parseIntent(raw: unknown, agentIds: Set<string>): IntentConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== 'object') throw new ConfigError('intent 必须是对象');
+  const i = raw as Record<string, unknown>;
+  const out: IntentConfig = {};
+  if (typeof i.enabled === 'boolean') out.enabled = i.enabled;
+  if (typeof i.agentId === 'string') {
+    // 意图层自己的 id 不在 agents 里（它不是业务 agent，不该被派发到）
+    if (agentIds.has(i.agentId)) {
+      throw new ConfigError(
+        `intent.agentId=${i.agentId} 与某个业务 agent 同名 —— 意图层不是可派发目标，换个名字`,
+      );
+    }
+    out.agentId = i.agentId;
+  }
+  if (typeof i.maxClarifyTurns === 'number') {
+    if (!Number.isInteger(i.maxClarifyTurns) || i.maxClarifyTurns < 1) {
+      throw new ConfigError('intent.maxClarifyTurns 必须是 ≥ 1 的整数');
+    }
+    out.maxClarifyTurns = i.maxClarifyTurns;
+  }
+  if (typeof i.dispatchTimeoutMs === 'number') {
+    if (i.dispatchTimeoutMs <= 0) throw new ConfigError('intent.dispatchTimeoutMs 必须是正数');
+    out.dispatchTimeoutMs = i.dispatchTimeoutMs;
+  }
+  return out;
+}
+
+/** 读文件 + 解析 + 校验。文件不存在时的错误要说清「你该抄哪个示例」。 */
+export async function loadConfig(path: string): Promise<ServiceConfig> {
+  let text: string;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code === 'ENOENT') {
+      throw new ConfigError(
+        `找不到配置文件 ${path} —— 抄一份 service.example.json 即可（` +
+          '最小可用配置只要 server / store / agents 三段）',
+      );
+    }
+    throw err;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new ConfigError(`${path} 不是合法 JSON：${(err as Error).message}`);
+  }
+  return parseConfig(raw);
+}
