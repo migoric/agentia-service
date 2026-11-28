@@ -179,6 +179,13 @@ RSI 的提案器只会被引导去改业务 agent —— 改一圈也修不到�
 （否则改一个轮数就让「提示词变了吗」误报成变了）；② `/admin/prompts` 把意图层单独报成
 `intent` 一栏，不混进 `agents` —— 它不是可派发目标，混进去会让人以为有个同名业务 agent。
 
+2026-11-28 NAS 真机（新镜像）：`/admin/prompts` 出现 `intent{source:/app/prompts/router.md,
+digest:7d9e3b180a13}`；往宿主 router.md 追加一行探针后 `POST /admin/reload` 回
+`intent-router: 7d9e3b180a13 → 6a3f65d6de48`，而 `report`/`billing` 在 `unchanged` 里
+（证明「只报该报的那一个」）；改回后 digest 回到 `7d9e3b180a13`。
+同一轮还验了 `tasks/get` 的 metadata 带 `toolCalls`（该服务两个 agent 都没有技能资产，
+所以是 `[]` —— 这正是「跑了但一个能力都没调」的正确读数；非空路径由单测覆盖）。
+
 已知取舍：`src/agents/*.ts` 与 `src/intent/router.ts` 里的内联 system 仍在（作为「没配
 prompt」时的兜底与文档）。
 两份文案理论上会漂移 —— 采纳文件之后，**文件是唯一真值**，内联那份只是历史默认。
