@@ -14,8 +14,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { INTENT_ID, Registry } from '../src/agents/registry.js';
 import { parseConfig, type ServiceConfig } from '../src/config.js';
-import { rpc, startService, stateOf, TEST_API_KEY, textParams } from './helpers.js';
+import { createStores } from '../src/store/index.js';
+import { baseConfig, rpc, startService, stateOf, TEST_API_KEY, textParams } from './helpers.js';
 
 const DIR_AGENT = '/agents/report/a2a';
 
@@ -212,6 +214,113 @@ describe('重载', () => {
     } finally {
       await s.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('意图层提示词外置', () => {
+  /**
+   * router 的 system 曾经只存在于 `src/intent/router.ts` 的代码里。后果很具体：
+   * **「router 自己答错」这类失败的闭环无解** —— 那些失败不在任何业务 agent 的 system
+   * 里，提案器只会被引导去改业务 agent，于是改了一圈也没修到点子上。
+   */
+  function intentProject(routerBody: string): { dir: string; file: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'svc-intent-'));
+    mkdirSync(join(dir, 'prompts'), { recursive: true });
+    const file = join(dir, 'prompts', 'router.md');
+    writeFileSync(file, `---\nname: intent-router\n---\n${routerBody}\n`);
+    return { dir, file };
+  }
+
+  function withIntent(dir: string): (c: ServiceConfig) => void {
+    return (c) => {
+      c.root = dir;
+      c.promptsDir = 'prompts';
+      c.intent = { ...c.intent, enabled: true, maxClarifyTurns: 3, prompt: 'router.md' };
+    };
+  }
+
+  it('文件生效，且 {{maxClarifyTurns}} 按配置渲染（digest 算的是原文）', async () => {
+    const { dir } = intentProject('你是调度器。最多问 {{maxClarifyTurns}} 轮。');
+    const s = await startService({ config: withIntent(dir) });
+    try {
+      const prompt = s.ctx.registry.intentPrompt();
+      assert.ok(prompt !== undefined, '配了 intent.prompt 就该有外置版本');
+      assert.match(prompt.text, /最多问 3 轮/);
+      assert.equal(prompt.text.includes('{{'), false, '占位符必须被替换，不能漏到模型面前');
+      assert.ok(prompt.info.digest !== undefined);
+
+      // 渲染参数变了不该让「提示词变了吗」误报成变了
+      const before = prompt.info.digest;
+      s.ctx.config.intent = { ...s.ctx.config.intent, maxClarifyTurns: 5 };
+      const summary = s.ctx.reload();
+      assert.equal(
+        summary.changed.some((c) => c.agent === INTENT_ID),
+        false,
+        '只改轮数不算提示词变了',
+      );
+      assert.equal(s.ctx.registry.intentPrompt()?.info.digest, before);
+      assert.match(s.ctx.registry.intentPrompt()?.text ?? '', /最多问 5 轮/);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('改文件 + 重载 ⇒ 与业务 agent 同一批换，回执里报 intent-router', async () => {
+    const { dir, file } = intentProject('第一版调度规则。');
+    const s = await startService({ config: withIntent(dir) });
+    try {
+      // /admin/prompts 要能问出意图层跑的是哪一版（单独一栏，不混进 agents）
+      const listed = (await (await fetch(`${s.base}/admin/prompts`)).json()) as {
+        intent: { digest?: string; source?: string } | null;
+        agents: Array<{ agent: string }>;
+      };
+      assert.ok(listed.intent?.digest !== undefined, '意图层必须在 /admin/prompts 里问得到');
+      assert.equal(
+        listed.agents.some((a) => a.agent === INTENT_ID),
+        false,
+      );
+
+      writeFileSync(file, '---\nname: intent-router\n---\n第二版调度规则。\n');
+      const body = (await (await fetch(`${s.base}/admin/reload`, { method: 'POST' })).json()) as {
+        changed: Array<{ agent: string; before?: string; after?: string }>;
+      };
+
+      const ch = body.changed.find((c) => c.agent === INTENT_ID);
+      assert.ok(ch !== undefined, '改了 router.md 就必须报出来');
+      assert.notEqual(ch.before, ch.after);
+      assert.match(s.ctx.registry.intentPrompt()?.text ?? '', /第二版调度规则/);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('文件缺失 ⇒ 启动期就失败（拖到第一个请求才炸会炸在用户身上）', async () => {
+    const { dir } = intentProject('没关系，会被删');
+    rmSync(join(dir, 'prompts', 'router.md'));
+    // 直接构造 Registry 而不是 startService：后者会先起 mock 端点，构造期抛错会把那个
+    // 句柄留在进程里（测试跑完不退），而这里要验的恰恰是「构造期就炸」
+    const config = baseConfig();
+    config.root = dir;
+    config.promptsDir = 'prompts';
+    config.intent = { ...config.intent, enabled: true, prompt: 'router.md' };
+    const stores = await createStores(config);
+    assert.throws(
+      () => new Registry({ config, store: stores.taskStore, sessionStore: stores.sessionStore }),
+      (e: unknown) => /提示词文件不存在/.test(e instanceof Error ? e.message : String(e)),
+    );
+  });
+
+  it('不配 intent.prompt ⇒ 用内联兜底（新仓开箱即跑）', async () => {
+    const s = await startService();
+    try {
+      assert.equal(s.ctx.registry.intentPrompt(), undefined);
+      const listed = (await (await fetch(`${s.base}/admin/prompts`)).json()) as {
+        intent: unknown;
+      };
+      assert.equal(listed.intent, null, '用内联版本时不该报一个没有文件的 digest');
+    } finally {
+      await s.close();
     }
   });
 });

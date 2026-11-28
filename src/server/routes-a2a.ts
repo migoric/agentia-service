@@ -196,9 +196,13 @@ async function intentSend(
     },
   };
 
+  // 意图层的 system：外置文件优先（随 `/admin/reload` 一起换，见 Registry.intentPrompt）。
+  // 每请求重读一次内存里的这份字符串 —— 文件本身只在重载时读盘
+  const intentPrompt = ctx.registry.intentPrompt();
   const app = createRouterApp({
     deps,
     maxClarifyTurns: maxClarifyTurns(ctx.config),
+    ...(intentPrompt !== undefined ? { system: intentPrompt.text } : {}),
     // 顺序有意义：decorator 先跑，后续 sink 拿到的才是带 `intent.route` 的同一份 trace
     sinks: [annotator, ...ctx.sinks],
   });

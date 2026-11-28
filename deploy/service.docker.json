@@ -25,6 +25,7 @@
   "intent": {
     "enabled": true,
     "maxClarifyTurns": 3,
-    "dispatchTimeoutMs": 20000
+    "dispatchTimeoutMs": 20000,
+    "prompt": "router.md"
   }
 }

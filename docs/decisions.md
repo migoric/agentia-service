@@ -171,7 +171,16 @@ per-run 的 system 覆盖（引擎侧能力），而不是继续往 user 里塞�
 的字段里写着 `claude-sonnet-4-5`），于是「换提示词」在 trace 里看不出来、「换模型」看起来
 像换了提示词。现在放 digest，没有文件时是 `inline`。
 
-已知取舍：`src/agents/*.ts` 里的内联 system 仍在（作为「没配 prompt」时的兜底与文档）。
+**意图层也被外置了（同一天补的）**：`intent.prompt` 指向 `prompts/router.md`，与 agent
+提示词同一批加载、同一批换。这一条不是「顺手补齐」，它决定闭环有没有用：**「router 自己
+答错」这类失败不在任何业务 agent 的 system 里**，只在 router 的 system 里。留在代码里时，
+RSI 的提案器只会被引导去改业务 agent —— 改一圈也修不到那个失败。
+两处细节：① 正文里的 `{{maxClarifyTurns}}` 按配置渲染，而 digest 算**文件原文**
+（否则改一个轮数就让「提示词变了吗」误报成变了）；② `/admin/prompts` 把意图层单独报成
+`intent` 一栏，不混进 `agents` —— 它不是可派发目标，混进去会让人以为有个同名业务 agent。
+
+已知取舍：`src/agents/*.ts` 与 `src/intent/router.ts` 里的内联 system 仍在（作为「没配
+prompt」时的兜底与文档）。
 两份文案理论上会漂移 —— 采纳文件之后，**文件是唯一真值**，内联那份只是历史默认。
 
 2026-11-28 真机验证（NAS + DeepSeek）：改宿主目录的 `prompts/report.md` → 未重载时

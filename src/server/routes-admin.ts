@@ -14,15 +14,20 @@
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { INTENT_ID } from '../agents/registry.js';
 import type { ServiceContext } from './context.js';
 
 export function registerAdminRoutes(app: FastifyInstance, ctx: ServiceContext): void {
   app.get('/admin/prompts', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
+    const all = ctx.registry.prompts();
     return {
       promptsDir: ctx.config.promptsDir ?? null,
       root: ctx.config.root ?? null,
-      agents: ctx.registry.prompts(),
+      // 意图层与业务 agent 分开报：它不是可派发目标，混在 `agents` 里会让人以为
+      // 有个叫 intent-router 的业务 agent。`null` = 用代码里的内联版本（没有文件可查）
+      intent: all.find((p) => p.agent === INTENT_ID)?.prompt ?? null,
+      agents: all.filter((p) => p.agent !== INTENT_ID),
     };
   });
 

@@ -18,10 +18,25 @@ import { createDispatchTools } from './dispatch.js';
 export interface RouterAppOptions {
   deps: DispatchDeps;
   maxClarifyTurns: number;
+  /**
+   * 外置的 system（`service.json` 的 `intent.prompt`，已渲染占位符）。
+   *
+   * 给了就用它，否则用下面的内联版本。外置的意义不只是「改提示词不用重构建」：
+   * **router 自己答错**这类失败不在任何业务 agent 的 system 里，只在 router 的 system 里。
+   * 留在代码里时，RSI 对它们完全无解 —— 提案器只会被引导去改业务 agent。
+   */
+  system?: string;
   client?: ModelClient;
   sinks?: TraceSink[];
 }
 
+/**
+ * 内联兜底（没有 `intent.prompt` 时用）。
+ *
+ * 与 `prompts/router.md` 保持**语义一致**，但不追求逐字相同：兜底存在的理由是
+ * 「新仓不配任何文件也能跑」，两边逐字同步只会多一处要维护的重复。
+ * 真要改调度规则，改文件那次才是生效的那次。
+ */
 function systemPrompt(maxClarifyTurns: number): string {
   return [
     '你是请求调度器。你的**唯一**职责是：判断用户这句话该由哪个 agent 办，然后用 dispatch 派出去。',
@@ -43,7 +58,7 @@ export function createRouterApp(opts: RouterAppOptions): AgentApp {
   return createApp({
     name: 'intent-router',
     providers: [{ provide: 'dispatch', useValue: createDispatchTools(opts.deps) }],
-    system: systemPrompt(opts.maxClarifyTurns),
+    system: opts.system ?? systemPrompt(opts.maxClarifyTurns),
     ...(opts.sinks ? { sinks: opts.sinks } : {}),
     maxIterations: 6,
     // 外侧兜底：dispatch 内部会在 timeoutMs 处主动返回 accepted，

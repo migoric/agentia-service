@@ -62,6 +62,22 @@ export interface AgentPromptInfo {
   readonly nameMismatch?: boolean;
 }
 
+/**
+ * 意图层的提示词（`intent.prompt`）；`undefined` = 用 `intent/router.ts` 里的内联版本。
+ *
+ * 与 agent 提示词放在同一张注册表里，是因为它们共享同一个生命周期：启动期加载、
+ * `/admin/reload` 原子换掉。分成两套加载路径的话，重载只换了一半是最难查的一种状态 ——
+ * 表现是「改了 router.md，业务 agent 变了、router 没变」，而两边的 digest 都正常。
+ */
+/** 意图层在 `/admin/prompts` 与重载回执里的 id（它不在 `agents[]` 里，得有个固定名字） */
+export const INTENT_ID = 'intent-router';
+
+export interface IntentPrompt {
+  /** 渲染后的正文（`{{maxClarifyTurns}}` 已替换） */
+  readonly text: string;
+  readonly info: AgentPromptInfo;
+}
+
 /** 一次重载的结果：谁变了、谁没变。**没有「失败」这一项** —— 失败会抛，旧表不动 */
 export interface ReloadSummary {
   readonly changed: Array<{
@@ -90,6 +106,8 @@ export class RegistryError extends Error {
 
 export class Registry {
   #byId: Map<string, AgentEntry>;
+  /** 意图层提示词（`intent.prompt`）；`undefined` = 用内联默认 */
+  #intent: IntentPrompt | undefined;
   readonly #defaultId: string;
 
   readonly #opts: RegistryOptions;
@@ -101,6 +119,7 @@ export class Registry {
       throw new RegistryError('service.json 里所有 agent 都是 enabled:false —— 没有可服务的 agent');
     }
     this.#byId = this.#buildEntries(configured);
+    this.#intent = this.#loadIntentPrompt();
 
     const declared = configured.find((a) => a.default === true);
     this.#defaultId = declared?.id ?? configured[0]?.id ?? '';
@@ -138,13 +157,69 @@ export class Registry {
         ...(entry.prompt.bytes !== undefined ? { bytes: entry.prompt.bytes } : {}),
       });
     }
+    // 意图层与业务 agent **同一批换**：只换一半时，router 会把活派给一个刚换了提示词的
+    // agent，而它自己的规则还是旧的 —— 两边都不算错，合起来却是一份没被验证过的组合
+    const nextIntent = this.#loadIntentPrompt();
+    const beforeIntent = this.#intent?.info.digest;
+    const afterIntent = nextIntent?.info.digest;
+    if (beforeIntent !== afterIntent) {
+      changed.push({
+        agent: INTENT_ID,
+        ...(beforeIntent !== undefined ? { before: beforeIntent } : {}),
+        ...(afterIntent !== undefined ? { after: afterIntent } : {}),
+        ...(nextIntent?.info.source !== undefined ? { source: nextIntent.info.source } : {}),
+        ...(nextIntent?.info.bytes !== undefined ? { bytes: nextIntent.info.bytes } : {}),
+      });
+    }
     this.#byId = next;
+    this.#intent = nextIntent;
     return { changed, unchanged };
   }
 
-  /** 当前每个 agent 的提示词来源（`/admin/prompts` 的出口） */
+  /**
+   * 当前每个 agent 的提示词来源（`/admin/prompts` 的出口）。
+   *
+   * 意图层排在最前、用固定 id `intent-router` 报出来：harness 的漂移预检按这个 id
+   * 就能验证「远端跑的是不是这一份」，而不需要为它单开一个接口。
+   */
   prompts(): Array<{ agent: string; prompt: AgentPromptInfo }> {
-    return this.list().map((e) => ({ agent: e.id, prompt: e.prompt }));
+    const intent =
+      this.#intent === undefined ? [] : [{ agent: INTENT_ID, prompt: this.#intent.info }];
+    return [...intent, ...this.list().map((e) => ({ agent: e.id, prompt: e.prompt }))];
+  }
+
+  /** 意图层提示词（渲染后）；没配 `intent.prompt` 时 `undefined` ⇒ 用内联默认 */
+  intentPrompt(): IntentPrompt | undefined {
+    return this.#intent;
+  }
+
+  /**
+   * 读 `intent.prompt`。
+   *
+   * 缺文件 / 空文件在**启动期**就抛（与 agent 提示词同一条纪律）：意图层是每个请求的
+   * 入口，它带着一个空 system 服务下去，症状是「派单质量突然变差」而不是任何报错。
+   */
+  #loadIntentPrompt(): IntentPrompt | undefined {
+    const rel = this.#opts.config.intent?.prompt;
+    if (rel === undefined) return undefined;
+    const abs = this.#absOf(rel);
+    const loaded = loadPromptFile(abs);
+    const turns = this.#opts.config.intent?.maxClarifyTurns ?? 3;
+    return {
+      // 占位符渲染放在读取之后：digest 算的是**文件正文**，不是渲染结果 ——
+      // 否则改一下 maxClarifyTurns 就会让「提示词变了吗」误报成变了
+      text: loaded.text.replaceAll('{{maxClarifyTurns}}', String(turns)),
+      info: { source: abs, digest: loaded.digest, bytes: loaded.bytes },
+    };
+  }
+
+  /** `promptsDir` 里的相对路径 → 绝对路径（agent 与意图层共用一条规则） */
+  #absOf(rel: string): string {
+    const base =
+      this.#opts.config.promptsDir !== undefined
+        ? resolve(this.#opts.config.root ?? '.', this.#opts.config.promptsDir)
+        : (this.#opts.config.root ?? '.');
+    return isAbsolute(rel) ? rel : resolve(base, rel);
   }
 
   #buildEntries(configured: AgentSelection[]): Map<string, AgentEntry> {
@@ -205,11 +280,7 @@ export class Registry {
    */
   #loadPrompt(sel: AgentSelection): { info: AgentPromptInfo; text?: string } {
     if (sel.prompt === undefined) return { info: {} };
-    const base =
-      this.#opts.config.promptsDir !== undefined
-        ? resolve(this.#opts.config.root ?? '.', this.#opts.config.promptsDir)
-        : (this.#opts.config.root ?? '.');
-    const abs = isAbsolute(sel.prompt) ? sel.prompt : resolve(base, sel.prompt);
+    const abs = this.#absOf(sel.prompt);
     const loaded = loadPromptFile(abs);
     return {
       text: loaded.text,

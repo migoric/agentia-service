@@ -114,6 +114,17 @@ export interface IntentConfig {
   maxClarifyTurns?: number;
   /** 子 agent 派发的默认预算（毫秒）。实际会与工具预算取更小者 */
   dispatchTimeoutMs?: number;
+  /**
+   * 意图层系统提示词文件（相对 `promptsDir`，与 `agents[].prompt` 同一条解析规则）。
+   *
+   * 不给就用代码里的内联版本（开箱即跑）。给了之后它**随 `/admin/reload` 一起换** ——
+   * 这是「router 自己答错」这类失败能被 RSI 修的**前提**：那些失败不在任何业务 agent 的
+   * system 里，只在 router 的 system 里。提示词留在代码里时，闭环对它们完全无解。
+   *
+   * 正文里 `{{maxClarifyTurns}}` 会被替换成 `intent.maxClarifyTurns`（缺省 3）：
+   * 澄清轮数是一个数，硬编码进正文就得在两处改，漏一处就是「说了 3 轮实际 5 轮」。
+   */
+  prompt?: string;
 }
 
 export interface ServiceConfig {
@@ -485,6 +496,12 @@ function parseIntent(raw: unknown, agentIds: Set<string>): IntentConfig | undefi
   if (typeof i.dispatchTimeoutMs === 'number') {
     if (i.dispatchTimeoutMs <= 0) throw new ConfigError('intent.dispatchTimeoutMs 必须是正数');
     out.dispatchTimeoutMs = i.dispatchTimeoutMs;
+  }
+  if (i.prompt !== undefined) {
+    if (typeof i.prompt !== 'string' || i.prompt.trim() === '') {
+      throw new ConfigError('intent.prompt 必须是非空字符串（相对 promptsDir 的文件名）');
+    }
+    out.prompt = i.prompt.trim();
   }
   return out;
 }
