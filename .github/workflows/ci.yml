@@ -31,7 +31,7 @@ jobs:
 
       - run: npm ci
 
-      # typecheck + lint + 57 个测试 + build。测试里已有真起进程的用例
+      # typecheck + lint + 测试套件 + build。测试里已有真起进程的用例
       # （tests/server.test.ts 用 port:0 起完整 Fastify 宿主、走鉴权与优雅停机），
       # 所以这一条就覆盖了「装配起来能不能应答」——不需要再单独起一遍。
       - run: npm run check

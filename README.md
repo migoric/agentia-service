@@ -154,7 +154,7 @@ POSTGRES_PASSWORD=... AGENTIA_API_KEY=... ANTHROPIC_API_KEY=... \
 
 ```bash
 npm run check     # typecheck + lint + test + build（CI 口径）
-npm test          # 55 个用例，全部真端口 + 真 HTTP
+npm test          # 100 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
 ```
 
 测试为什么这么写（为什么不用 `app.inject()`、为什么要起假 Anthropic 端点）见
