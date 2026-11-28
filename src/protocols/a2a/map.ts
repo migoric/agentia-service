@@ -200,6 +200,9 @@ export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
        * 一个任务可能被审批挂起过、跑了两段，只看最后一段会漏掉前半段的钱。
        */
       ...(usage !== undefined ? { usage } : {}),
+      // 轮次：harness 报告里「跑了几轮」的读数。不报的话远程用例一律显示 0 轮，
+      // 而那在人眼里像「什么都没跑」
+      ...(rec.result?.iterations !== undefined ? { iterations: rec.result.iterations } : {}),
       ...(rec.suspendedReason ? { suspendedReason: rec.suspendedReason } : {}),
       ...(rec.pendingApprovals && rec.pendingApprovals.length > 0
         ? { pendingApprovals: rec.pendingApprovals }

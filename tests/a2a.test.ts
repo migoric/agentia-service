@@ -166,6 +166,9 @@ test('判据 19：tasks/get 能查到终态；tasks/cancel 打终态回 -32002',
   const model = (got.result?.metadata as { model?: string } | undefined)?.model;
   assert.equal(typeof model, 'string', 'metadata 要带 model');
   assert.ok((model as string).length > 0, 'model 不能是空串');
+
+  const iters = (got.result?.metadata as { iterations?: number } | undefined)?.iterations;
+  assert.ok((iters ?? 0) >= 1, 'metadata 要带 iterations（否则远程评测里每条都显示 0 轮）');
   // 归属按任务记（`task_context`），所以换一个进程/几小时后拿同一个 id 回来问，
   // 也能拿回**原来那个**上下文 —— 而不是 `unknown#billing` 这种占位
   assert.equal(got.result?.contextId, 'ctx-19', 'tasks/get 必须回真正的上下文');
