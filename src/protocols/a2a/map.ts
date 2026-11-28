@@ -68,6 +68,13 @@ export interface A2AMessage {
   taskId?: string;
   contextId?: string;
   kind?: 'message';
+  /**
+   * 协议允许的扩展位（A2A 0.3.0 的 `Message.metadata`）。
+   *
+   * 意图层用它带 `routedTo`：客户端（与 harness）据此知道「这句话其实是哪个 agent 说的」。
+   * 正文里也可能提到，但那是**模型措辞**，不能当读数用 —— 评测要的是确定值。
+   */
+  metadata?: Record<string, unknown>;
 }
 
 export interface A2AArtifact {
@@ -103,7 +110,7 @@ export function messageText(message: A2AMessage | undefined): string {
 
 export function agentMessage(
   text: string,
-  refs: { taskId?: string; contextId?: string } = {},
+  refs: { taskId?: string; contextId?: string; metadata?: Record<string, unknown> } = {},
 ): A2AMessage {
   return {
     kind: 'message',
@@ -111,6 +118,7 @@ export function agentMessage(
     parts: [{ kind: 'text', text }],
     ...(refs.taskId ? { taskId: refs.taskId } : {}),
     ...(refs.contextId ? { contextId: refs.contextId } : {}),
+    ...(refs.metadata !== undefined ? { metadata: refs.metadata } : {}),
   };
 }
 

@@ -265,6 +265,26 @@ test('意图入口返回 Message（不是 Task）：它不产生任务，产生�
   assert.equal(r.result?.kind, 'message');
   assert.equal(r.result?.role, 'agent');
   assert.ok(messageTextOf(r.result).length > 0, '意图层必须有话回');
+
+  // 谁答的必须**结构化**地说出来：正文里也常提 agent 名字，但那是模型措辞，
+  // 拿它做评测读数（routeAccuracy）会在模型换个说法时静默失真
+  const md = r.result?.metadata as { routedTo?: string; taskId?: string } | undefined;
+  assert.ok(md?.routedTo !== undefined, '响应 metadata 要带 routedTo（实际派给的 agent）');
+  assert.ok(['report', 'billing'].includes(md.routedTo as string), `未知 agent：${md.routedTo}`);
+  assert.ok(md.taskId !== undefined && md.taskId.length > 0, 'routedTo 要配一个 taskId');
+
+  // 同一件事在 trace 事件里也要对得上，否则「事后审计」与「当时告诉客户端的」
+  // 会各说各话，而排查时没人知道该信哪个
+  const routerTrace = collected.traces
+    .filter((t) => t.spans.some((sp) => sp.events.some((e) => e.name === 'intent.route')))
+    .at(-1);
+  assert.ok(routerTrace !== undefined, '意图层的 trace 里应有 intent.route 事件');
+  const root = routerTrace.spans.find((sp) => sp.spanId === routerTrace.rootSpanId);
+  const body = root?.events.find((e) => e.name === 'intent.route')?.body as
+    | { chosen?: string }
+    | undefined;
+  assert.equal(body?.chosen, md.routedTo, 'trace 事件与响应 metadata 必须说同一个 agent');
+  assert.notEqual(body?.chosen, '(由 dispatch 决定)', '这个占位符已经换成真值');
 });
 
 test('租户隔离：别人的 taskId 一律「不存在」—— 查 / 续 / 取消三条路都堵住', async () => {

@@ -75,14 +75,23 @@ per-run 的 system 覆盖（引擎侧能力），而不是继续往 user 里塞�
 - **顺带成了租户隔离的载体**：同一个表里的 `tenant` 让「别人的 taskId」表现为「不存在」
   （与真不存在同码 —— 差别话术本身是租户线索）。
 
-### 4. 意图层的 `intent.route` 事件里 `chosen` 是 `'(由 dispatch 决定)'`
+### 4. 意图层的 `chosen`：已换成真值（2026-11-28 修）
 
-决策发生在工具调用之前，但**派给谁**是模型在 `dispatch` 的入参里给的。
-所以目前事件里只有 `candidates` 与 `reason`，`chosen` 从 dispatch 的返回值才能知道
-（`onDispatched` 回调里已经拿到 `agentId`）。
+原来 `intent.route` 事件里的 `chosen` 是硬编码的 `'(由 dispatch 决定)'` —— 决策发生在
+工具调用之前，而「派给谁」要等 `dispatch` 返回才知道。于是这个事件只说了「我考虑过谁」，
+没说「最后派了谁」；而**事后审计要的正是后者**。
 
-什么时候该修：把 `onDispatched` 拿到的 `agentId` 回填进这个事件（需要把事件写入点
-从「run 结束后」挪到「dispatch 返回时」）。
+现在 `onDispatched` 回调（它本来就拿到了 `{agentId, taskId}`，只是只写了绑定表）把结果
+回填到一个 per-request 的闭包对象，两处一起用：
+
+1. `intent.route` 事件的 `chosen` 是真 agentId，另带 `taskId`；没派发时如实写 `'(未派发)'`；
+2. A2A 响应的 `Message.metadata` 带 `{ routedTo, taskId }`。
+
+第二条是**评测能读到路由的前提**：正文里也常出现 agent 名字，但那是模型措辞 ——
+拿它算 `routeAccuracy` 会在模型换个说法时静默失真。结构化字段不会。
+
+（闭包里为什么用 `const routed: {...} = {}` 而不是 `let x: T | undefined`：TS 对
+「在一个闭包里赋值、在另一个闭包里读」的窄化很保守，那种写法会逼出一串非空断言。）
 
 ### 5. `message/stream` 走引擎的 `streamTask`，但**不转发 trace 帧**
 

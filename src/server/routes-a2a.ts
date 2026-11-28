@@ -129,6 +129,13 @@ async function intentSend(
   const binding = await ctx.stores.intentStore.get(contextId);
   const turnSeq = (binding?.turnSeq ?? 0) + 1;
   const capabilities = buildCapabilities(candidates);
+  /**
+   * 这次意图派单的**实际**结果（由 `onDispatched` 回填）。
+   *
+   * 用对象而不是 `let x: T | undefined`：TS 对「闭包内赋值」的窄化很保守，
+   * 在另一个闭包里读会一直报可能是 undefined，于是到处要写非空断言 —— 那反而更危险。
+   */
+  const routed: { agentId?: string; taskId?: string } = {};
 
   const deps: DispatchDeps = {
     baseUrl: ctx.config.server.publicUrl,
@@ -140,6 +147,9 @@ async function intentSend(
     timeoutMs: dispatchTimeoutMs(ctx.config),
     queue: ctx.queue,
     onDispatched: async ({ agentId, taskId }) => {
+      // 记下这次真派给了谁：下面的事件与响应都要用它（这是唯一的真值来源）
+      routed.agentId = agentId;
+      routed.taskId = taskId;
       await ctx.stores.intentStore.put({
         contextId,
         agentId,
@@ -161,7 +171,10 @@ async function intentSend(
         time: Date.now(),
         name: 'intent.route',
         body: {
-          chosen: '(由 dispatch 决定)',
+          // dispatch 工具一返回就写进 `routed`，而 export 发生在 run 收尾之后 ——
+          // 顺序天然正确，不需要额外同步。没派发时如实说「未派发」，不再用占位措辞
+          chosen: routed.agentId ?? '(未派发)',
+          ...(routed.taskId !== undefined ? { taskId: routed.taskId } : {}),
           candidates: capabilities.map((c) => c.id),
           reason: 'intent',
         },
@@ -188,6 +201,11 @@ async function intentSend(
   // 意图层不产生 task：它产出的是一次派发的结果，作为 Message 返回（A2A 允许）
   const replyMsg: A2AMessage = agentMessage(outcome.result.finalText || '（调度器没有产出内容）', {
     contextId,
+    // 结构化地告诉客户端「谁答的」。正文里也常提到 agent 名字，但那是措辞，
+    // 拿它做评测读数会在模型换个说法时静默失真
+    ...(routed.agentId !== undefined
+      ? { metadata: { routedTo: routed.agentId, taskId: routed.taskId } }
+      : {}),
   });
   return {
     result: replyMsg,
