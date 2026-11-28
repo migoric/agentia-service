@@ -19,18 +19,64 @@ import { HttpException } from '@migor/agentia';
 import type { Principal } from '../auth/principal.js';
 import { principalCanAccess } from '../auth/principal.js';
 
+export interface TenantQuota {
+  maxCostUsd?: number;
+  maxTotalTokens?: number;
+}
+
 export interface TenantContext {
   /** 引擎原生路由绑的 agent（`serve` 一个 handler 只能一个 app） */
   defaultAgentId: string;
   defaultPromptVersion: string;
   /** 租户级预算上限（缺省值；`service.json` 的 agent 项可再压） */
-  quota?: { maxCostUsd?: number; maxTotalTokens?: number };
+  quota?: TenantQuota;
+  /** 按租户名覆盖配额（`limits.tenantQuotas`）。命中优先于 `quota` */
+  tenantQuotas?: Readonly<Record<string, TenantQuota>>;
+  /** 评测租户前缀（缺省 `eval-`）。命中它的租户走 `evalQuota` */
+  evalTenantPrefix?: string;
+  /** 评测租户的默认预算 —— 见 `EVAL_QUOTA` 的注释 */
+  evalQuota?: TenantQuota;
 }
+
+/**
+ * 评测租户的默认预算。
+ *
+ * 为什么评测要单独一档：评测是**批量的、可重跑的**，一次评测套几十条用例，
+ * 跑飞了就是几十倍的账单；而它的产出不进线上指标，出问题也没人第一时间发现。
+ * 线上租户跑飞了有告警，评测租户跑飞了只有账单。
+ *
+ * 0.5 美元 / 200k token 是「够跑几十条用例、但烧不了多少」的量级；要跑大规模
+ * 评测就显式配 `limits.tenantQuotas`，让"这条评测被允许花多少"变成一份可 review 的配置。
+ */
+const EVAL_QUOTA: TenantQuota = { maxCostUsd: 0.5, maxTotalTokens: 200_000 };
 
 function stricter(a: number | undefined, b: number | undefined): number | undefined {
   if (a === undefined) return b;
   if (b === undefined) return a;
   return Math.min(a, b);
+}
+
+/**
+ * 这个租户能用多少预算。三条来源按优先级：显式按租户配 > 评测租户默认 > 全局缺省。
+ *
+ * 取**更严者**是刻意的（与 `stricter` 同一口径）：配额是多处配的，任何一处配小了
+ * 都该生效 —— 否则「评测库的配额」会被一条更宽松的全局配置悄悄盖掉。
+ */
+function quotaFor(ctx: TenantContext, tenant: string): TenantQuota | undefined {
+  const explicit = ctx.tenantQuotas?.[tenant];
+  const prefix = ctx.evalTenantPrefix ?? 'eval-';
+  const isEval = tenant.startsWith(prefix);
+  const fallback = isEval ? (ctx.evalQuota ?? EVAL_QUOTA) : ctx.quota;
+  if (explicit === undefined) return fallback;
+  if (fallback === undefined) return explicit;
+  return {
+    ...(stricter(explicit.maxCostUsd, fallback.maxCostUsd) !== undefined
+      ? { maxCostUsd: stricter(explicit.maxCostUsd, fallback.maxCostUsd) }
+      : {}),
+    ...(stricter(explicit.maxTotalTokens, fallback.maxTotalTokens) !== undefined
+      ? { maxTotalTokens: stricter(explicit.maxTotalTokens, fallback.maxTotalTokens) }
+      : {}),
+  };
 }
 
 export function makeResolveRunOptions(ctx: TenantContext) {
@@ -43,6 +89,7 @@ export function makeResolveRunOptions(ctx: TenantContext) {
     if (!principalCanAccess(principal, ctx.defaultAgentId)) {
       throw new HttpException(403, { error: `该凭据无权访问 agent "${ctx.defaultAgentId}"` });
     }
+    const quota = quotaFor(ctx, principal.tenant);
     return {
       blackboard: { principal },
       labels: {
@@ -51,10 +98,8 @@ export function makeResolveRunOptions(ctx: TenantContext) {
         promptVersion: ctx.defaultPromptVersion,
         via: principal.via,
       },
-      ...(ctx.quota?.maxCostUsd !== undefined ? { maxCostUsd: ctx.quota.maxCostUsd } : {}),
-      ...(ctx.quota?.maxTotalTokens !== undefined
-        ? { maxTotalTokens: ctx.quota.maxTotalTokens }
-        : {}),
+      ...(quota?.maxCostUsd !== undefined ? { maxCostUsd: quota.maxCostUsd } : {}),
+      ...(quota?.maxTotalTokens !== undefined ? { maxTotalTokens: quota.maxTotalTokens } : {}),
     };
   };
 }

@@ -15,7 +15,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import type { TaskRecord } from '@migor/agentia';
+import { type TaskRecord, TOOL_OUTPUT_EVENT, type TraceRecordEvent } from '@migor/agentia';
 import type { AgentEntry } from '../../agents/registry.js';
 import type { Principal } from '../../auth/principal.js';
 import { subSessionIdOf } from '../../intent/session.js';
@@ -30,6 +30,9 @@ import {
   toTaskState,
 } from './map.js';
 import { asObject, RpcError, RpcErrorCode, requireString } from './rpc.js';
+
+/** `streamTask` 的帧类型没从包里导出；从方法签名上取，避免抄一份形状 */
+type StreamFrame = Parameters<Parameters<AgentEntry['runner']['streamTask']>[1]>[0];
 
 /** 终态集合 —— `suspended` 刻意不在里面 */
 const SETTLED = new Set(['succeeded', 'failed', 'cancelled']);
@@ -183,6 +186,7 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
 
   // —— 路径 A：带 taskId ⇒ 这是「继续那个任务」，不是新任务 ——
   if (message.taskId) {
+    await assertOwnership(deps, message.taskId);
     const existing = await deps.entry.runner.poll(message.taskId);
     if (!existing) {
       throw new RpcError(RpcErrorCode.TASK_NOT_FOUND, `任务不存在：${message.taskId}`);
@@ -292,6 +296,14 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
   );
 
   await deps.stores.intentStore.touch(contextId, { lastTaskId: submitted.taskId, turnSeq });
+  // 任务 → 上下文的归属按任务记一份：`tasks/get` 允许客户端拿**任何时刻**的 taskId
+  // 回来问，而绑定表的 `lastTaskId` 只有一格（见 `rememberTask` 的注释）
+  await deps.stores.intentStore.rememberTask({
+    taskId: submitted.taskId,
+    contextId,
+    agentId,
+    tenant: deps.principal.tenant,
+  });
 
   const settled = blocking
     ? await waitForSettle(submitted, (id) => deps.entry.runner.poll(id), {
@@ -309,6 +321,7 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
 export async function handleTasksGet(deps: A2ADeps, rawParams: unknown): Promise<A2ATask> {
   const params = asObject(rawParams ?? {}, 'params');
   const id = requireString(params.id, 'params.id');
+  await assertOwnership(deps, id);
   const rec = await deps.entry.runner.poll(id);
   if (!rec) throw new RpcError(RpcErrorCode.TASK_NOT_FOUND, `任务不存在：${id}`);
   return toA2ATask(rec, { contextId: await contextOf(deps, id), suspendedHint: suspendHint(rec) });
@@ -317,6 +330,7 @@ export async function handleTasksGet(deps: A2ADeps, rawParams: unknown): Promise
 export async function handleTasksCancel(deps: A2ADeps, rawParams: unknown): Promise<A2ATask> {
   const params = asObject(rawParams ?? {}, 'params');
   const id = requireString(params.id, 'params.id');
+  await assertOwnership(deps, id);
   const before = await deps.entry.runner.poll(id);
   if (!before) throw new RpcError(RpcErrorCode.TASK_NOT_FOUND, `任务不存在：${id}`);
   if (SETTLED.has(before.status)) {
@@ -339,22 +353,59 @@ export async function handleTasksCancel(deps: A2ADeps, rawParams: unknown): Prom
   }
 }
 
-/** 从绑定表里找这个 task 属于哪个 context（找不到就编一个稳定的占位，不抛） */
-async function contextOf(deps: A2ADeps, _taskId: string): Promise<string> {
-  // 引擎的 TaskRecord 不存 contextId（它不认识这个协议概念），所以反查不了。
-  // v1 的口径：`tasks/get` 返回的 contextId 用 `unknown#<agentId>` —— 诚实标注「不知道」，
-  // 而不是每查一次生成一个新 UUID（那会让客户端以为上下文变了）。
-  return `unknown#${deps.entry.id}`;
+/**
+ * 这个 task 属于哪个 context。
+ *
+ * 读 `task_context` 归属表（`message/send` 派发时写入）。查不到时给一个**稳定**占位
+ * `unknown#<agentId>`：显式路由直投（`POST /agents/<id>/tasks`）本来就没有 A2A 上下文，
+ * 老数据也可能被 prune 掉。绝不每次生成新 UUID —— 那会让客户端以为「同一个任务换了
+ * 上下文」，比诚实地说「不知道」更糟。
+ */
+async function contextOf(deps: A2ADeps, taskId: string): Promise<string> {
+  const found = await deps.stores.intentStore.findContextOfTask(taskId);
+  return found?.contextId ?? `unknown#${deps.entry.id}`;
 }
 
 /**
- * 流式：把「状态变化」翻成 A2A 的 `status-update` 帧。
+ * 任务归属校验 —— 租户隔离里**唯一不可省**的那条。
  *
- * **不转发引擎的 trace 事件** —— 客户端不该看到子 agent 的每次工具调用，
- * 而且那是内部形状（与 A2A 的 update 完全两套）。只转发：状态变化、最终 artifact。
+ * `taskId` 是 UUID，猜不到，但「猜不到」不是隔离：一个租户只要拿到过一次 id
+ * （日志、报错信息、别人的截图），`tasks/get` 就能读出完整的 finalText。所以每个
+ * 按 id 进来的方法都要过这一关。
  *
- * 用轮询而不是 `streamTask`：我们要的是「状态变了没有」，而 trace 帧的粒度太细
- * （一次 run 可能几百帧），直接转发会让客户端收到大量无关事件。
+ * 两条刻意的选择：
+ * - **查不到就放行**。显式路由直投（`POST /agents/<id>/tasks`）没有 A2A 上下文，
+ *   归属表里没有它；一律拒绝会让这条老路径整体失效。不对称是有意的：能证明
+ *   「属于别人」才拒绝，证明不了就当成自己的（那条路径本来就没有跨租户的可能）。
+ * - **拒绝的话术与「不存在」完全一致**（都回 -32001）。差别话术等于把 taskId
+ *   变成一个可探测的租户线索：攻击者能从「不存在」与「无权」的差别里确认某个 id 存在。
+ */
+async function assertOwnership(deps: A2ADeps, taskId: string): Promise<void> {
+  const found = await deps.stores.intentStore.findContextOfTask(taskId);
+  if (found === undefined) return;
+  // 空串 = 老数据（加 tenant 列之前写的），按「未知」放行，理由同上
+  if (found.tenant === '') return;
+  if (found.tenant !== deps.principal.tenant) {
+    throw new RpcError(RpcErrorCode.TASK_NOT_FOUND, `任务不存在：${taskId}`);
+  }
+}
+
+/**
+ * 流式：事件驱动（引擎的 `streamTask`）+ 终态以记录为准。
+ *
+ * 之前是 250ms 轮询 `poll`。短任务看不出差别，长任务里客户端三十秒只收到一句
+ * 「working」—— 中间调了哪些工具、哪一步失败了，全落在轮询的缝里。引擎本来就有
+ * `streamTask`（先重放后实时、终态发 `end`、跨进程发 `unavailable`），自己再轮一遍
+ * 是重复实现，而且实现得更差。
+ *
+ * 四条纪律：
+ * 1. **不转发 trace 帧原文**。客户端不该看到子 agent 的每次 span（那是内部形状，
+ *    与 A2A 的 update 完全两套）。只把 `tool.output` 翻成一句人话挂到 `status-update`。
+ * 2. **终态以 `end` 带的记录为准**，不自己拼状态。
+ * 3. **`input-required` 提前收流**：状态已经送到了，客户端接下来会另发 `message/send`；
+ *    流挂着只会让连接白等（引擎那边也不把 suspended 算终态）。
+ * 4. **跨进程不回退成轮询**：`unavailable` 之后引擎会补 `end` 或 `closed`，照它收尾。
+ *    自己再轮一遍等于开第二条真相，两条一有分歧就没法判断该信谁。
  */
 export async function streamTaskUpdates(
   deps: A2ADeps,
@@ -363,52 +414,130 @@ export async function streamTaskUpdates(
   emit: (payload: Record<string, unknown>) => void,
   opts: { signal?: AbortSignal; maxDurationMs?: number } = {},
 ): Promise<void> {
-  const interval = deps.pollMs ?? 250;
   const deadline = Date.now() + (opts.maxDurationMs ?? 5 * 60_000);
   let lastState: A2ATaskState | undefined;
 
-  for (;;) {
-    if (opts.signal?.aborted) return;
-    if (Date.now() > deadline) return;
-
-    const rec = await deps.entry.runner.poll(taskId);
-    if (!rec) {
-      emit({
-        kind: 'status-update',
-        taskId,
-        contextId,
-        status: { state: 'unknown', timestamp: new Date().toISOString() },
-        final: true,
-      });
-      return;
-    }
+  const sendState = (rec: TaskRecord): boolean => {
     const update = statusUpdate(rec, contextId, suspendHint(rec));
     if (update.status.state !== lastState) {
       emit(update as unknown as Record<string, unknown>);
       lastState = update.status.state;
     }
-    if (isTerminal(update.status.state)) {
-      if (update.status.state === 'completed' && rec.result?.finalText) {
-        emit({
-          kind: 'artifact-update',
-          taskId,
-          contextId,
-          artifact: {
-            artifactId: `${taskId}-final`,
-            name: 'final',
-            parts: [{ kind: 'text', text: rec.result.finalText }],
-          },
-          lastChunk: true,
-        });
-      }
-      return;
-    }
-    // `input-required` 之后流可以继续挂着（客户端会另发 message/send），
-    // 但为了不吊死连接，这里**结束这一轮流**：状态已经送到了。
-    if (update.status.state === 'input-required') return;
+    return isTerminal(update.status.state);
+  };
 
-    await new Promise((r) => setTimeout(r, interval));
+  const sendArtifact = (rec: TaskRecord): void => {
+    const text = rec.result?.finalText;
+    if (text === undefined || text === '') return;
+    emit({
+      kind: 'artifact-update',
+      taskId,
+      contextId,
+      artifact: {
+        artifactId: `${taskId}-final`,
+        name: 'final',
+        parts: [{ kind: 'text', text }],
+      },
+      lastChunk: true,
+    });
+  };
+
+  // 首帧：立刻把当前状态送出去。`streamTask` 的第一帧要等它自己的 poll 周期，
+  // 而「客户端刚连上就连一句 working 都没有」是最容易被当成挂死的体验
+  const initial = await deps.entry.runner.poll(taskId);
+  if (initial === undefined) {
+    emit({
+      kind: 'status-update',
+      taskId,
+      contextId,
+      status: { state: 'unknown', timestamp: new Date().toISOString() },
+      final: true,
+    });
+    return;
   }
+  if (sendState(initial)) {
+    sendArtifact(initial);
+    return;
+  }
+  if (lastState === 'input-required') return;
+
+  /**
+   * 帧队列 + 唤醒：`streamTask` 的 listener 是**同步**调用的，所以 emit 天然串行
+   * （不需要额外的锁）；主循环 await 队列，等待时靠 ping 提前醒来。
+   */
+  const queue: StreamFrame[] = [];
+  let wake: (() => void) | undefined;
+  const ping = (): void => {
+    const w = wake;
+    wake = undefined;
+    w?.();
+  };
+  const unsubscribe = await deps.entry.runner.streamTask(taskId, (f) => {
+    queue.push(f);
+    ping();
+  });
+
+  try {
+    for (;;) {
+      if (opts.signal?.aborted === true) return;
+      if (Date.now() > deadline) return;
+
+      const frame = queue.shift();
+      if (frame === undefined) {
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+          // 兜底：没有新帧时也要定期醒来检查 deadline / abort
+          setTimeout(resolve, 500);
+        });
+        continue;
+      }
+
+      if (frame.type === 'end') {
+        if (sendState(frame.record)) sendArtifact(frame.record);
+        return;
+      }
+      if (frame.type === 'closed') return;
+      if (frame.type === 'unavailable') continue; // 随后会补 end / closed
+      if (frame.type === 'trace') {
+        const note = progressNote(frame.event);
+        if (note !== undefined) {
+          emit({
+            kind: 'status-update',
+            taskId,
+            contextId,
+            status: {
+              state: lastState ?? 'working',
+              timestamp: new Date().toISOString(),
+              message: agentMessage(note, { taskId, contextId }),
+            },
+            final: false,
+          });
+        }
+      }
+      // `truncated`：重放缓冲被裁了前面一段，不影响状态，忽略即可
+    }
+  } finally {
+    unsubscribe();
+  }
+}
+
+/**
+ * 把一条记账事件翻成一句进度；其余事件一律不翻译。
+ *
+ * 只有 `tool.output` 值得说：它是「这一步做完了」的唯一边界（llm.turn 的粒度是模型
+ * 往返，一次 run 里可能几十次，翻出来是噪声）。名字用导出的常量而不是字面量 ——
+ * 那个名字是跨层契约，改名时编译要能报错。
+ *
+ * 导出是为了能单独测这张翻译表：走完整流的路径需要「一个有工具、又不需要审批」的
+ * 任务，而 mock 模型里只有带审批的 `issue_refund` 会真的调工具 —— 那种测试会因为
+ * 一个与翻译无关的原因（审批流程变了）而红。
+ */
+export function progressNote(e: TraceRecordEvent): string | undefined {
+  if (e.type !== 'span.event' || e.event.name !== TOOL_OUTPUT_EVENT) return undefined;
+  const body = e.event.body as { tool?: unknown; ok?: unknown } | null;
+  const tool = typeof body?.tool === 'string' ? body.tool : undefined;
+  if (tool === undefined) return undefined;
+  return body?.ok === false ? `调用 ${tool} 失败` : `已调用 ${tool}`;
 }
 
 export { agentMessage };

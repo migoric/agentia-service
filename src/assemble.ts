@@ -17,6 +17,7 @@ import { createAuthenticator } from './auth/index.js';
 import type { ServiceConfig } from './config.js';
 import { ContextQueue } from './intent/queue.js';
 import { startMockAnthropic } from './mock/server.js';
+import { DEFAULT_EVAL_PREFIX, excludeTenantPrefix } from './observability/eval-metrics.js';
 import { buildFastify } from './server/app.js';
 import type { ServiceContext } from './server/context.js';
 import { mountEngine } from './server/engine-mount.js';
@@ -78,6 +79,19 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
     else process.env.ANTHROPIC_API_KEY = prevApiKey;
   };
 
+  /**
+   * 指标：**既是记账的 trace sink，也是 `/metrics` 的出口**。
+   *
+   * 只把它交给 `createHttpHandler({ metrics })` 是不够的 —— 那个选项只决定「谁来渲染
+   * 文本」，记账必须让 trace 真的流过 `sinks`。2026-11-28 实测到的形状就是这个：
+   * `/metrics` 打得开、格式正确、所有计数器恒为 0 —— 一个永远不会报错的空面板。
+   */
+  const metrics = excludeTenantPrefix(
+    metricsSink(),
+    config.limits?.evalTenantPrefix ?? DEFAULT_EVAL_PREFIX,
+  );
+  sinks.push(metrics);
+
   const registry = new Registry({
     config,
     store: stores.taskStore,
@@ -88,7 +102,6 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
   const internalToken = randomBytes(32).toString('hex');
   const authenticate = createAuthenticator(config.auth, { internalToken });
   const queue = new ContextQueue();
-
   let draining = false;
   const readiness = async (): Promise<{ ok: boolean; detail?: string }> => {
     try {
@@ -130,10 +143,19 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
       defaultAgentId: defaultEntry.id,
       defaultPromptVersion:
         defaultEntry.selection.model ?? defaultEntry.def.defaultModel ?? 'default',
+      // 配额以前只有类型、没有接线（`TenantContext.quota` 从没被赋值）—— 那是
+      // 最坏的一种配置：字段存在、文档写着、实际不生效。这里把它接上。
+      ...(config.limits?.tenantQuotas !== undefined
+        ? { tenantQuotas: config.limits.tenantQuotas }
+        : {}),
+      ...(config.limits?.evalTenantPrefix !== undefined
+        ? { evalTenantPrefix: config.limits.evalTenantPrefix }
+        : {}),
     }),
     authorizeTask: makeAuthorizeTask(),
     resolveApprovalActor: makeApprovalActor(),
-    metrics: metricsSink(),
+    // 出口：把同一个 sink 交给 handler 渲染（记账走上面那次 `sinks.push`）
+    metrics,
     // 内部异常原文不回给调用方（内部拓扑不外泄）
     exposeErrors: false,
   });
@@ -178,6 +200,7 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
       draining = true;
     },
     close: async () => {
+      metrics.stop();
       await app.close().catch(() => undefined);
       await stores.close().catch(() => undefined);
       await mockServer?.close().catch(() => undefined);

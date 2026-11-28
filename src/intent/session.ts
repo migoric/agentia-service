@@ -34,6 +34,29 @@ export interface IntentSessionStore {
   delete(contextId: string): Promise<void>;
   /** 删掉早于 `olderThanMs` 未更新的行；返回删除条数 */
   prune(olderThanMs: number): Promise<number>;
+
+  /**
+   * 记下「这个子任务属于哪个上下文」。
+   *
+   * 为什么不能只靠 `lastTaskId` 反查：绑定表每个上下文只有**一格** `lastTaskId`，
+   * 上下文推进到第 3 轮之后，第 1 轮那个任务就再也查不到自己的上下文了。而
+   * `tasks/get` 是协议里**可以随时拿旧 id 来问**的方法（A2A 客户端会把 taskId
+   * 存起来，几小时后回来查），所以归属必须按任务记，不能按上下文记「最近一个」。
+   *
+   * 引擎的 `TaskRecord` 里没有这个字段，也不该有 —— 它是协议概念（A2A 的 contextId），
+   * 引擎不认识。宿主记在宿主这边。
+   */
+  rememberTask(binding: {
+    taskId: string;
+    contextId: string;
+    agentId: string;
+    tenant: string;
+  }): Promise<void>;
+
+  /** 反查任务归属；查不到返回 undefined（老数据、或记录已被 prune 掉） */
+  findContextOfTask(
+    taskId: string,
+  ): Promise<{ contextId: string; agentId: string; tenant: string } | undefined>;
 }
 
 export function subSessionIdOf(contextId: string, agentId: string): string {
@@ -42,9 +65,30 @@ export function subSessionIdOf(contextId: string, agentId: string): string {
 
 export class MemoryIntentSessionStore implements IntentSessionStore {
   readonly #map = new Map<string, IntentBinding>();
+  /** taskId → 归属。与 `#map` 分开存：一张表按上下文索引，一张按任务索引 */
+  readonly #tasks = new Map<string, { contextId: string; agentId: string; tenant: string }>();
 
   async get(contextId: string): Promise<IntentBinding | undefined> {
     return this.#map.get(contextId);
+  }
+
+  async rememberTask(binding: {
+    taskId: string;
+    contextId: string;
+    agentId: string;
+    tenant: string;
+  }): Promise<void> {
+    this.#tasks.set(binding.taskId, {
+      contextId: binding.contextId,
+      agentId: binding.agentId,
+      tenant: binding.tenant,
+    });
+  }
+
+  async findContextOfTask(
+    taskId: string,
+  ): Promise<{ contextId: string; agentId: string; tenant: string } | undefined> {
+    return this.#tasks.get(taskId);
   }
 
   async put(binding: IntentBinding): Promise<void> {
@@ -114,7 +158,56 @@ export class PgIntentSessionStore implements IntentSessionStore {
         updated_at      bigint NOT NULL
       )
     `);
+    // 任务 → 上下文。单独一张表而不是 `intent_session` 的一列：一个上下文有多个任务，
+    // 塞进一列就只能记最后一个（见 `rememberTask` 的注释）。
+    //
+    // `tenant` 是**隔离**用的，不是展示字段：`tasks/get` 拿它判断「这个任务是不是你的」。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS task_context (
+        task_id     text PRIMARY KEY,
+        context_id  text NOT NULL,
+        agent_id    text NOT NULL,
+        tenant      text NOT NULL DEFAULT '',
+        created_at  bigint NOT NULL
+      )
+    `);
+    // 老表（2026-11-28 之前建的）没有 tenant 列。加列而不是重建：那份表里已经有
+    // 线上任务的归属，重建等于把它们全丢掉（那些任务的 `tasks/get` 会退化成占位）。
+    // 老行的 tenant 落在空串上，语义是「未知」—— 与 `assertOwnership` 的放行分支对齐。
+    await client.query(
+      `ALTER TABLE task_context ADD COLUMN IF NOT EXISTS tenant text NOT NULL DEFAULT ''`,
+    );
     return new PgIntentSessionStore(client);
+  }
+
+  async rememberTask(binding: {
+    taskId: string;
+    contextId: string;
+    agentId: string;
+    tenant: string;
+  }): Promise<void> {
+    await this.client.query(
+      `INSERT INTO task_context (task_id, context_id, agent_id, tenant, created_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (task_id) DO UPDATE SET
+         context_id = EXCLUDED.context_id,
+         agent_id = EXCLUDED.agent_id,
+         tenant = EXCLUDED.tenant`,
+      [binding.taskId, binding.contextId, binding.agentId, binding.tenant, Date.now()],
+    );
+  }
+
+  async findContextOfTask(
+    taskId: string,
+  ): Promise<{ contextId: string; agentId: string; tenant: string } | undefined> {
+    const { rows } = await this.client.query(
+      'SELECT context_id, agent_id, tenant FROM task_context WHERE task_id = $1',
+      [taskId],
+    );
+    const row = rows[0] as { context_id: string; agent_id: string; tenant: string } | undefined;
+    return row
+      ? { contextId: row.context_id, agentId: row.agent_id, tenant: row.tenant }
+      : undefined;
   }
 
   async get(contextId: string): Promise<IntentBinding | undefined> {

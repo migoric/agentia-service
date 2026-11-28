@@ -127,3 +127,35 @@ test('limits 只认白名单键，非整数拒载', () => {
     /concurrency 必须是 ≥ 0 的整数/,
   );
 });
+
+test('limits.tenantQuotas：按租户配额可配，坏值与陌生键都拒载', () => {
+  const c = parseConfig({
+    ...minimal,
+    limits: {
+      tenantQuotas: { 'eval-nightly': { maxCostUsd: 0.2 }, acme: { maxTotalTokens: 5000 } },
+      evalTenantPrefix: 'eval-',
+    },
+  });
+  assert.deepEqual(c.limits?.tenantQuotas, {
+    'eval-nightly': { maxCostUsd: 0.2 },
+    acme: { maxTotalTokens: 5000 },
+  });
+  assert.equal(c.limits?.evalTenantPrefix, 'eval-');
+
+  // 拼错的键如果被静默忽略，配额就静默消失了 —— 那比没配更危险（人以为配了）
+  assert.throws(
+    () => parseConfig({ ...minimal, limits: { tenantQuotas: { acme: { maxCost: 1 } } } }),
+    /不认识 "maxCost"/,
+  );
+  assert.throws(
+    () => parseConfig({ ...minimal, limits: { tenantQuota: {} } }),
+    /limits 不认识 "tenantQuota"/,
+  );
+  assert.throws(
+    () => parseConfig({ ...minimal, limits: { tenantQuotas: { acme: { maxCostUsd: 0 } } } }),
+    /必须是正数/,
+  );
+  // 空对象等于没配：保留它会让「这个租户被显式配过」变成假信号
+  const empty = parseConfig({ ...minimal, limits: { tenantQuotas: { acme: {} } } });
+  assert.equal(empty.limits?.tenantQuotas, undefined);
+});

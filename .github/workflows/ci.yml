@@ -1,0 +1,79 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 连续推送时旧的那一次跑完也没人看 —— 直接取消，省 runner 分钟也省噪音
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# 只读：CI 不需要写仓库任何东西
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # 依赖是 registry 上的版本区间（^0.10.16），不并排 checkout 上游仓。
+      # 这同时就是「发布的包能不能被外人装」的日常验证：CI 装的是别人装的那一份，
+      # 所以 agentia 发版后这里红了，说明新版本真的破坏了宿主侧。
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      # typecheck + lint + 57 个测试 + build。测试里已有真起进程的用例
+      # （tests/server.test.ts 用 port:0 起完整 Fastify 宿主、走鉴权与优雅停机），
+      # 所以这一条就覆盖了「装配起来能不能应答」——不需要再单独起一遍。
+      - run: npm run check
+
+  # 镜像能不能构建：`deploy/Dockerfile` 是交付物的一部分，它坏了在本地往往晚于
+  # 发版才被发现（本地有 node_modules，容器里没有；非 root 用户的文件权限也只有在
+  # 容器里才暴露 —— 2026-11-28 就踩过一次 EACCES）。
+  #
+  # 刻意不在这里跑 compose（要 PG + agents 资产）：真部署的验证在 NAS 上做过，见
+  # docs/decisions.md 的「验证记录」。CI 只钉两条：镜像能构建；**内置 service.json
+  # 引用的 env 缺了就立刻非零退出**。后者是安全属性 —— 一个「缺配置也能起来」的
+  # 镜像会让编排器显示 healthy，而所有请求都在 500。
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 构建镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          load: true
+          tags: agentia-service:ci
+
+      - name: 缺 env 时必须非零退出（不能起来一个「healthy 但全 500」的服务）
+        run: |
+          set +e
+          out=$(docker run --rm agentia-service:ci 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          echo "exit=$code"
+          if [ "$code" -eq 0 ]; then
+            echo "::error::没有 env 时进程不该以 0 退出"
+            exit 1
+          fi
+          echo "$out" | grep -q '配置引用了环境变量' || {
+            echo "::error::应明确指出缺哪个环境变量，而不是给一个裸栈"
+            exit 1
+          }

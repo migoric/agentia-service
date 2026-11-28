@@ -11,6 +11,8 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { TOOL_INPUT_EVENT, TOOL_OUTPUT_EVENT } from '@migor/agentia';
+import { progressNote } from '../src/protocols/a2a/methods.js';
 import type { Started } from './helpers.js';
 import {
   artifactText,
@@ -19,6 +21,7 @@ import {
   rpc,
   startService,
   stateOf,
+  TEST_API_KEY,
   textParams,
   toolOutcomes,
 } from './helpers.js';
@@ -143,13 +146,27 @@ test('判据 19：tasks/get 能查到终态；tasks/cancel 打终态回 -32002',
     base: svc.base,
     path: DIRECT,
     method: 'message/send',
-    params: textParams('查我那张发票'),
+    params: textParams('查我那张发票', { contextId: 'ctx-19' }),
   });
   const id = String(sent.result?.id);
 
   const got = await rpc({ base: svc.base, path: DIRECT, method: 'tasks/get', params: { id } });
   assert.equal(got.status, 200);
   assert.equal(stateOf(got.result), 'completed');
+  // 归属按任务记（`task_context`），所以换一个进程/几小时后拿同一个 id 回来问，
+  // 也能拿回**原来那个**上下文 —— 而不是 `unknown#billing` 这种占位
+  assert.equal(got.result?.contextId, 'ctx-19', 'tasks/get 必须回真正的上下文');
+
+  // 第二轮派发会把绑定表的 `lastTaskId` 挤掉；第一个任务的归属仍然查得到
+  const second = await rpc({
+    base: svc.base,
+    path: DIRECT,
+    method: 'message/send',
+    params: textParams('再查一张', { contextId: 'ctx-19' }),
+  });
+  assert.notEqual(second.result?.id, id, '第二轮应是新任务');
+  const again = await rpc({ base: svc.base, path: DIRECT, method: 'tasks/get', params: { id } });
+  assert.equal(again.result?.contextId, 'ctx-19', '旧任务不该因为新一轮而丢掉上下文');
 
   const cancel = await rpc({
     base: svc.base,
@@ -248,4 +265,104 @@ test('意图入口返回 Message（不是 Task）：它不产生任务，产生�
   assert.equal(r.result?.kind, 'message');
   assert.equal(r.result?.role, 'agent');
   assert.ok(messageTextOf(r.result).length > 0, '意图层必须有话回');
+});
+
+test('租户隔离：别人的 taskId 一律「不存在」—— 查 / 续 / 取消三条路都堵住', async () => {
+  const s = await startService({ apikey: true });
+  try {
+    const at = (key: string) => ({ authorization: `Bearer ${key}` });
+    const sent = await rpc({
+      base: s.base,
+      path: DIRECT,
+      method: 'message/send',
+      headers: at(TEST_API_KEY),
+      params: textParams('查我那张发票', { contextId: 'ctx-acme' }),
+    });
+    const id = String(sent.result?.id);
+    assert.ok(id.length > 0 && id !== 'undefined', `acme 应拿到 taskId，收到 ${String(id)}`);
+
+    const other = at('billing-only-key-123');
+    // 三条按 id 进来的路径都要拦。只拦 tasks/get 的话，攻击面只是换了个方法名
+    const got = await rpc({
+      base: s.base,
+      path: DIRECT,
+      method: 'tasks/get',
+      headers: other,
+      params: { id },
+    });
+    assert.equal(got.error?.code, -32001, '别人的任务必须表现为「不存在」');
+
+    const cont = await rpc({
+      base: s.base,
+      path: DIRECT,
+      method: 'message/send',
+      headers: other,
+      params: textParams('接着办', { taskId: id }),
+    });
+    assert.equal(cont.error?.code, -32001, '不能往别人的任务里插话');
+
+    const cancel = await rpc({
+      base: s.base,
+      path: DIRECT,
+      method: 'tasks/cancel',
+      headers: other,
+      params: { id },
+    });
+    assert.equal(cancel.error?.code, -32001, '不能取消别人的任务');
+
+    // 自己查得到（否则「一律拒绝」也能过上面三条）
+    const mine = await rpc({
+      base: s.base,
+      path: DIRECT,
+      method: 'tasks/get',
+      headers: at(TEST_API_KEY),
+      params: { id },
+    });
+    assert.equal(mine.result?.contextId, 'ctx-acme');
+  } finally {
+    await s.close();
+  }
+});
+
+test('流的进度翻译表：只有 tool.output 会被翻成一句话，其余一律不翻', () => {
+  const out = progressNote({
+    seq: 1,
+    type: 'span.event',
+    spanId: 's',
+    event: { time: 1, name: TOOL_OUTPUT_EVENT, body: { tool: 'lookup_invoice', ok: true } },
+  });
+  assert.equal(out, '已调用 lookup_invoice');
+  assert.equal(
+    progressNote({
+      seq: 2,
+      type: 'span.event',
+      spanId: 's',
+      event: { time: 1, name: TOOL_OUTPUT_EVENT, body: { tool: 'issue_refund', ok: false } },
+    }),
+    '调用 issue_refund 失败',
+  );
+  // 入参事件不该翻（客户端不需要看到工具参数），span 边界也不该翻
+  assert.equal(
+    progressNote({
+      seq: 3,
+      type: 'span.event',
+      spanId: 's',
+      event: { time: 1, name: TOOL_INPUT_EVENT, body: {} },
+    }),
+    undefined,
+  );
+  assert.equal(
+    progressNote({ seq: 4, type: 'span.end', spanId: 's', endedAt: 2, status: 'ok' }),
+    undefined,
+  );
+  // body 形状不对时宁可不说，也不要说一句「已调用 undefined」
+  assert.equal(
+    progressNote({
+      seq: 5,
+      type: 'span.event',
+      spanId: 's',
+      event: { time: 1, name: TOOL_OUTPUT_EVENT, body: null },
+    }),
+    undefined,
+  );
 });

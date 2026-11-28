@@ -124,6 +124,16 @@ export interface ServiceConfig {
     maxConcurrentRuns?: number;
     concurrency?: number;
     maxQueued?: number;
+    /**
+     * 按租户覆盖预算上限（`tenant → { maxCostUsd, maxTotalTokens }`）。
+     *
+     * 评测租户（`eval-` 前缀）即使不配也有一份保守默认（见 `tenant/resolve.ts` 的
+     * `EVAL_QUOTA`）：批量重跑跑飞了只有账单、没有告警，所以默认要小，要跑大规模评测
+     * 就把「这条评测被允许花多少」写成配置。
+     */
+    tenantQuotas?: Record<string, { maxCostUsd?: number; maxTotalTokens?: number }>;
+    /** 评测租户前缀，缺省 `eval-` */
+    evalTenantPrefix?: string;
   };
   agents: AgentSelection[];
   intent?: IntentConfig;
@@ -244,6 +254,18 @@ export function parseConfig(raw: unknown): ServiceConfig {
 
   const limitsRaw = (o.limits ?? {}) as Record<string, unknown>;
   const limits: ServiceConfig['limits'] = {};
+  const LIMIT_KEYS = [
+    'maxConcurrentRuns',
+    'concurrency',
+    'maxQueued',
+    'tenantQuotas',
+    'evalTenantPrefix',
+  ] as const;
+  for (const key of Object.keys(limitsRaw)) {
+    if (!(LIMIT_KEYS as readonly string[]).includes(key)) {
+      throw new ConfigError(`limits 不认识 "${key}"（可用: ${LIMIT_KEYS.join(', ')}）`);
+    }
+  }
   for (const key of ['maxConcurrentRuns', 'concurrency', 'maxQueued'] as const) {
     const v = limitsRaw[key];
     if (v === undefined) continue;
@@ -251,6 +273,44 @@ export function parseConfig(raw: unknown): ServiceConfig {
       throw new ConfigError(`limits.${key} 必须是 ≥ 0 的整数，收到 ${String(v)}`);
     }
     limits[key] = v;
+  }
+  const quotasRaw = limitsRaw.tenantQuotas;
+  if (quotasRaw !== undefined) {
+    if (typeof quotasRaw !== 'object' || quotasRaw === null || Array.isArray(quotasRaw)) {
+      throw new ConfigError(
+        'limits.tenantQuotas 必须是对象（租户名 → { maxCostUsd, maxTotalTokens }）',
+      );
+    }
+    const quotas: NonNullable<ServiceConfig['limits']>['tenantQuotas'] = {};
+    for (const [tenant, v] of Object.entries(quotasRaw as Record<string, unknown>)) {
+      if (typeof v !== 'object' || v === null || Array.isArray(v)) {
+        throw new ConfigError(`limits.tenantQuotas.${tenant} 必须是对象`);
+      }
+      const q = v as Record<string, unknown>;
+      const out: { maxCostUsd?: number; maxTotalTokens?: number } = {};
+      for (const k of Object.keys(q)) {
+        if (k !== 'maxCostUsd' && k !== 'maxTotalTokens') {
+          throw new ConfigError(
+            `limits.tenantQuotas.${tenant} 不认识 "${k}"（可用: maxCostUsd, maxTotalTokens）`,
+          );
+        }
+        const n = q[k];
+        if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
+          throw new ConfigError(`limits.tenantQuotas.${tenant}.${k} 必须是正数，收到 ${String(n)}`);
+        }
+        out[k] = n;
+      }
+      // 空对象等于「没配」：留着会让「这个租户被显式配过」变成一个假信号
+      if (Object.keys(out).length > 0) quotas[tenant] = out;
+    }
+    if (Object.keys(quotas).length > 0) limits.tenantQuotas = quotas;
+  }
+  const evalPrefix = limitsRaw.evalTenantPrefix;
+  if (evalPrefix !== undefined) {
+    if (typeof evalPrefix !== 'string' || evalPrefix.trim() === '') {
+      throw new ConfigError('limits.evalTenantPrefix 必须是非空字符串');
+    }
+    limits.evalTenantPrefix = evalPrefix;
   }
 
   const maxBodyBytes = server.maxBodyBytes;
