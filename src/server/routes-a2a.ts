@@ -136,7 +136,13 @@ async function intentSend(
    * 用对象而不是 `let x: T | undefined`：TS 对「闭包内赋值」的窄化很保守，
    * 在另一个闭包里读会一直报可能是 undefined，于是到处要写非空断言 —— 那反而更危险。
    */
-  const routed: { agentId?: string; taskId?: string } = {};
+  const routed: {
+    agentId?: string;
+    taskId?: string;
+    /** 派单三态（done / needs_input / accepted / failed）—— 唯一的结构化成败来源 */
+    status?: string;
+    reason?: string;
+  } = {};
 
   const deps: DispatchDeps = {
     baseUrl: ctx.config.server.publicUrl,
@@ -147,6 +153,13 @@ async function intentSend(
     capabilities,
     timeoutMs: dispatchTimeoutMs(ctx.config),
     queue: ctx.queue,
+    onResult: (result) => {
+      routed.status = result.status;
+      if ('reason' in result && typeof result.reason === 'string') routed.reason = result.reason;
+      if (result.status === 'needs_input' && result.question !== undefined) {
+        routed.reason = result.question;
+      }
+    },
     onDispatched: async ({ agentId, taskId }) => {
       // 记下这次真派给了谁：下面的事件与响应都要用它（这是唯一的真值来源）
       routed.agentId = agentId;
@@ -208,6 +221,19 @@ async function intentSend(
       ...(routed.agentId !== undefined ? { routedTo: routed.agentId, taskId: routed.taskId } : {}),
       // 意图层自己用的模型（与 agent 的 model 同源，都是引擎的缺省解析）
       model: resolveDefaultModel(),
+      // 派单三态：客户端据此判「能不能直接用」（而不是从模型的措辞里猜）
+      ...(routed.status !== undefined
+        ? {
+            dispatch: {
+              status: routed.status,
+              ...(routed.agentId !== undefined ? { agentId: routed.agentId } : {}),
+              ...(routed.taskId !== undefined ? { taskId: routed.taskId } : {}),
+              ...(routed.reason !== undefined ? { reason: routed.reason } : {}),
+            },
+          }
+        : {}),
+      // 意图层自己这次 run 的轮次（远程评测的报告要读）
+      iterations: outcome.result.iterations,
       // 意图层自己这次 run 的用量（派单的判断成本）
       usage: (() => {
         const u = outcome.result.trace.totalUsage;

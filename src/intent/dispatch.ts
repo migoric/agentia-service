@@ -51,6 +51,15 @@ export interface DispatchDeps {
   queue: ContextQueue;
   /** 结算后的绑定写入（把 lastTaskId 记下来，下一轮才能「继续那个任务」） */
   onDispatched?: (info: { agentId: string; taskId: string }) => void | Promise<void>;
+  /**
+   * 派单**最终结果**（三态 + failed 之一）。
+   *
+   * `onDispatched` 只覆盖「已经提交成功」那一刻（它拿得到 taskId，但那时还不知道
+   * 子任务是跑完了、还是等着审批、还是超时降级）。而这三种结局对调用方意味着完全
+   * 不同的事：done 可以直接用，needs_input 要人补信息，accepted 得让用户过会儿再来。
+   * 没有一个结构化出口时，客户端只能从**模型复述的自然语言**里猜 —— 那是措辞，不是读数。
+   */
+  onResult?: (result: DispatchResult) => void;
 }
 
 function digest(s: string): string {
@@ -143,7 +152,9 @@ export function createDispatchTools(deps: DispatchDeps) {
       }
 
       // 同一 context 串行：并发两条会让子 agent 的会话历史交错成「连续两条 user」
-      return queue.run(contextId, () => this.dispatchOnce(input.agentId, input.task));
+      const result = await queue.run(contextId, () => this.dispatchOnce(input.agentId, input.task));
+      deps.onResult?.(result);
+      return result;
     }
 
     async dispatchOnce(agentId: string, task: string): Promise<DispatchResult> {
