@@ -198,6 +198,27 @@ digest 回到原值。重载前提交的 task 在重载后仍 `completed` 且 `c
 
 ---
 
+### 10. 2026-11-29 审计修复：治理只挂在一条腿上
+
+一轮外部审计发现同一类缺陷又出现了**四次**——字段/能力都有，但没接到业务入口的消费端：
+
+| 修的是什么 | 之前的形状 | 现在 |
+|---|---|---|
+| 重启收敛 | 全仓没有一处调 `runner.resumePending()`，而 `deploy/README.md` 写着「重启后接管未完成任务」 | 装配时先扫一次 + `AGENTIA_RESUME_SCAN_MS` 周期扫（顺带催到期唤醒与审批超时） |
+| 租户配额 | 只接进 `resolveRunOptions`（`/run` `/tasks`），A2A / OpenAI / dispatch 都没带预算 | 统一走 `quotaFromConfig`，三个入口全部带上 `maxCostUsd/maxTotalTokens`；测试从 HTTP 打进去断言**引擎收到的 options**，不再只测 resolver |
+| 停机排空 | 只排 `engineHandler`（默认 agent）+ 重载换下的 runner；OpenAI / 意图层的 `app.run` 不在任何账上 | 遍历全部 runner；两条同步 run 走 `ctx.trackRun` 记账；draining 时 A2A 回 503（可重试）而不是 `-32603` |
+| 内部凭据 | `randomBytes(32)` 每进程随机、无配置项 ⇒ 多副本 dispatch 必 401 | `AGENTIA_INTERNAL_TOKEN`（≥16 字符，启动期校验）；多副本边界写进 `deploy/README.md` |
+| `maxClarifyTurns` | 注释写「硬上限」，实现只拼进 system prompt | 用路由会话历史计数，超限直接列候选、不再调模型（`intent/clarify.ts`） |
+| A2A 的 `promptVersion` | 还在放模型名（引擎 handler 那侧已修，这侧漏了） | 统一放提示词 digest / `inline` |
+| 意图入口 metadata | 只报 router 自己的 usage，无 `toolCalls` ⇒ harness 远程成本与技能归因系统性失真 | 回传被派单任务的 `usage/toolCalls`，并用 `usageSource` 标明来源；`routerUsage` 单独留一份 |
+| 保留期 | `prune()` 两套实现都在，零调用者；`task_context` 更是没人清 | `AGENTIA_RETENTION_DAYS > 0` 时周期清理绑定 / 任务归属 / 会话；缺省关闭 |
+| 发现性接口 | `/agents`、agent-card、`/v1/models` 不按 `agentIds` 过滤 | 与 A2A 同口径过滤；看不见的 agent 与不存在回同一个 404 |
+
+**没做（刻意留边界）**：`/admin/tasks`（列全量任务）没有加 —— 「admin 能看哪些租户的
+任务」是一个需要产品决定的口径，先用 `/admin/health` 覆盖「谁在飞 / 谁在等我批」；
+多副本的异步面仍是引擎声明的「单写者 + 粘性路由」，不在宿主层假装解决。
+同步 `POST /run` 的幂等键 / deadline / SSE 续订属引擎设计级，记在引擎审计里。
+
 ## 测试口径（为什么这些用例长这样）
 
 三个刻意的选择，写在 `tests/helpers.ts` 与各文件开头：

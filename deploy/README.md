@@ -83,6 +83,33 @@ curl -H "authorization: Bearer $AGENTIA_ADMIN_KEY" http://<host>:<port>/admin/pr
 
 实测（NAS 上真跑）：`收到信号 SIGTERM` → 5.0s 后 `引擎已排空 drained:true` → 容器重启。
 
+## 运维旋钮（env）
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `AGENTIA_RESUME_SCAN_MS` | 30000 | 恢复扫描间隔：认领孤儿任务、催到期唤醒、审批超时。`0` = 只启动扫一次 |
+| `AGENTIA_RETENTION_DAYS` | 0（关） | 清掉早于 N 天未更新的意图绑定 / 任务归属 / 会话历史。**不配就不删数据** |
+| `AGENTIA_RETENTION_SWEEP_MS` | 21600000 | 保留期巡检间隔（6h） |
+| `AGENTIA_INTERNAL_TOKEN` | 每进程随机 | 服务间凭据（dispatch 回打自己用）。**多副本必须显式设同一个值**，否则 LB 转到别的副本会 401；≥16 字符 |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | 不设 | 打开 OTLP/JSON trace 导出（如 `http://collector:4318`） |
+| `TRACE_PATH` | 不设 | 额外落一份 JSONL trace（调试/留档） |
+
+启动时会先扫一次未完成任务（`resumePending`），之后按 `AGENTIA_RESUME_SCAN_MS` 周期扫 ——
+**没有这一步，进程崩溃/滚动发布后落在 PG 里的 `running` 任务会永远卡住**（之前的注释写着
+「重启后接管未完成任务」，但代码里没有任何调用者）。
+
+### 多副本的边界（先读再扩）
+
+- **同步 `/run`** 可以多副本（无状态）。
+- **A2A / 意图层 / OpenAI 端点**会走 `runner.submit` 或 `app.run`，任务流跨进程只能降级
+  （`stream.unavailable`），审批 / 取消的互斥是**进程内**的 —— 引擎的
+  `agentia/docs/multi-replica.md` 把这条边界写得很清楚：异步面是「单写者 + 粘性路由」，
+  不是「多加副本就线性扩」。
+- 多副本**必须**设 `AGENTIA_INTERNAL_TOKEN`：意图层的 `dispatch` 回打 `publicUrl`，
+  随机 token 在别的副本上校验不过，表现为「直连正常、意图入口时好时坏」。
+- `/admin/health` 的读数（`inFlight` / `suspended`）与 `/healthz` 一样都是**本进程**口径，
+  聚合要靠监控端。
+
 ## 探针语义（别弄反）
 
 | 端点 | 回答的问题 | 谁用 |

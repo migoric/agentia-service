@@ -48,6 +48,7 @@ curl -s localhost:8080/a2a -H 'content-type: application/json' -d '{
 | `POST /run`、`POST /tasks`、`GET /tasks/:id` … | 引擎原生（只绑定 default agent，见 `docs/decisions.md` D3） |
 | `GET /admin/prompts` | 每个 agent 的提示词来源文件与 digest（**要 admin 角色**） |
 | `POST /admin/reload` | 重读提示词文件并换表（要 admin 角色）；返回谁改了 |
+| `GET /admin/health` | 每个 agent 的在飞 / 挂起读数（要 admin 角色）；`/healthz` 只看默认 agent |
 
 协议细节（版本、状态映射、错误码、多轮与审批）见 **[docs/a2a.md](docs/a2a.md)**。
 
@@ -154,7 +155,7 @@ POSTGRES_PASSWORD=... AGENTIA_API_KEY=... ANTHROPIC_API_KEY=... \
 
 ```bash
 npm run check     # typecheck + lint + test + build（CI 口径）
-npm test          # 100 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
+npm test          # 123 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
 ```
 
 测试为什么这么写（为什么不用 `app.inject()`、为什么要起假 Anthropic 端点）见
