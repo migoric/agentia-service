@@ -33,13 +33,42 @@ AGENTIA_PUBLIC_URL=http://192.168.1.10:8080 \
 源码只能以压缩包上岛时（本项目在 NAS 上验证过这条路）：
 
 ```bash
-tar czf app.tar.gz src package.json package-lock.json tsconfig.json
+tar czf app.tar.gz src prompts package.json package-lock.json tsconfig.json
 # Dockerfile 用 ADD（会自动解压 tar.gz）代替 COPY 源码树
 ```
+
+`prompts/` 要一起打进去：`service.json` 的 `promptsDir` 指向它，缺了会在**启动期**失败
+（而不是起一个「提示词是空的」的 agent）。
 
 `Dockerfile` 里 `ADD app.tar.gz ./` 之后就是常规流程。这样构建上下文只有两个文件
 （`Dockerfile` + `app.tar.gz`），适合只提供「上传文件 + 创建 Compose 项目」两件事的
 远程管理通道。
+
+## 改提示词：挂宿主目录 + 一次重载
+
+镜像里那份 `prompts/` 只是「没挂卷也能起来」的兜底。要能改文件就生效，把它挂掉：
+
+```yaml
+services:
+  agentia-service:
+    volumes:
+      - ./prompts:/app/prompts:ro
+```
+
+然后：
+
+```bash
+# 改宿主上的 ./prompts/report.md
+curl -X POST http://<host>:<port>/admin/reload \
+  -H "authorization: Bearer $AGENTIA_ADMIN_KEY"
+curl -H "authorization: Bearer $AGENTIA_ADMIN_KEY" http://<host>:<port>/admin/prompts
+```
+
+两个管理端点都要 `admin` 角色（`service.json` 里那条 key 的 `roles` 要带 `"admin"`）。
+文件坏了（缺失 / 空 / frontmatter 未闭合）时重载返回 400 且**旧版本继续服务** ——
+先建新表再整体换，不会留下半新半旧的状态。
+
+`ro` 是刻意的：容器不该改它的提示词，改的地方只有一个（宿主或 CI 的产物目录）。
 
 ## 三个必须配对的时间参数
 

@@ -140,6 +140,44 @@ per-run 的 system 覆盖（引擎侧能力），而不是继续往 user 里塞�
 在 agentia-harness 侧还有一次（`EvalCase.route`）。所以新增配置项时，测试断言要落在
 「调用方最终拿到的值」上，而不是「配置解析出来的对象」上。
 
+### 9. 提示词外置 + 原子重载（2026-11-28）
+
+提示词从代码搬到 `agents[].prompt` 指向的文件。两个理由，第二个才是主因：
+
+1. 改一句措辞不必走一次 CI + 滚动发布（业务常态）。
+2. **让「改的那一份」就是「远程真正生效的那一份」** —— 这是 agentia-harness 的
+   `rsi --remote` 的前提。在那之前，service 的 system 写在 `build()` 里、烤进镜像，
+   RSI 改本地资产对远程零影响，整条路结构性无效（harness 侧 `docs/rsi.md` 有完整推演）。
+
+格式**刻意与 harness 的 agent 资产一致**（frontmatter + 正文）。做转换层就会引入
+「本地改的和线上跑的不是同一个文件」这种最难查的偏差。
+
+四个决定：
+
+- **显式重载，不 watch**：编辑器写文件不是原子的，watch 会把半写完的文件当成一版提示词；
+  跑评测时那等于把中间态当候选。
+- **先建新表再整体换**：逐个替换时，第 3 个 agent 的文件坏掉会留下「前两个新的、第三个旧的」
+  中间态，而它会一直服务。抛错 ⇒ 表一次都没动。
+- **换表后必须重建引擎 handler**：提示词在 `createApp` 时烘焙，`createHttpHandler` 又把
+  app/runner 绑死。只换 registry 会让 `/v1/run` 用旧话术、`/agents/<id>/a2a` 用新的。
+  所以 `mountEngine` 收的是 `getHandler()` 而不是 handler 值。
+- **`svc.drain()` 取代 `engineHandler.drain()`**：重载换下来的 runner 可能还有在飞任务，
+  只排当前那个会让进程带着未收口任务退出（日志还写着 `drained:true`）。只保留
+  `inFlight > 0` 的旧 entry，避免列表无界增长。
+
+顺带修一个错标：trace 的 `promptVersion` 标签原来放的是**模型名**（一个叫 promptVersion
+的字段里写着 `claude-sonnet-4-5`），于是「换提示词」在 trace 里看不出来、「换模型」看起来
+像换了提示词。现在放 digest，没有文件时是 `inline`。
+
+已知取舍：`src/agents/*.ts` 里的内联 system 仍在（作为「没配 prompt」时的兜底与文档）。
+两份文案理论上会漂移 —— 采纳文件之后，**文件是唯一真值**，内联那份只是历史默认。
+
+2026-11-28 真机验证（NAS + DeepSeek）：改宿主目录的 `prompts/report.md` → 未重载时
+`/admin/prompts` 仍是旧 digest（证明不是自动生效）→ `POST /admin/reload` 报
+`e98b7c107911 → 49ec4cf4ae4c` → 新请求第一行出现 `[PROMPT-V2]` → 改回后重载标记消失、
+digest 回到原值。重载前提交的 task 在重载后仍 `completed` 且 `contextId` 不变。
+非 admin key 打两个管理端点都是 403。
+
 ---
 
 ## 测试口径（为什么这些用例长这样）

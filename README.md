@@ -46,6 +46,8 @@ curl -s localhost:8080/a2a -H 'content-type: application/json' -d '{
 | `POST /agents/<id>/a2a` | A2A 直连（显式指定，**不被改派**） |
 | `POST /v1/chat/completions`、`GET /v1/models` | OpenAI 兼容 |
 | `POST /run`、`POST /tasks`、`GET /tasks/:id` … | 引擎原生（只绑定 default agent，见 `docs/decisions.md` D3） |
+| `GET /admin/prompts` | 每个 agent 的提示词来源文件与 digest（**要 admin 角色**） |
+| `POST /admin/reload` | 重读提示词文件并换表（要 admin 角色）；返回谁改了 |
 
 协议细节（版本、状态映射、错误码、多轮与审批）见 **[docs/a2a.md](docs/a2a.md)**。
 
@@ -91,13 +93,40 @@ export const AGENTS: Record<string, AgentDefinition> = {
   "server": { "port": 8080, "host": "0.0.0.0", "publicUrl": "${env:AGENTIA_PUBLIC_URL}" },
   "auth": { "mode": "apikey", "apiKeys": [{ "key": "${env:AGENTIA_API_KEY}", "tenant": "acme" }] },
   "store": { "dsn": "${env:DATABASE_URL}" },   // 或 "memory"
-  "agents": [{ "id": "report", "default": true }, { "id": "billing" }],
+  "promptsDir": "prompts",                                     // 提示词文件根目录（可选）
+  "agents": [
+    { "id": "report", "default": true, "prompt": "report.md" },// 给了就覆盖代码里的内联 system
+    { "id": "billing" }
+  ],
   "intent": { "enabled": true, "maxClarifyTurns": 3, "dispatchTimeoutMs": 20000 }
 }
 ```
 
-`"${env:NAME}"` 在 `store.dsn`、`server.publicUrl`、`auth.apiKeys[].key/tenant` 里可用；
-引用的变量不存在时**加载期报错**，不会静默变成空串。
+`"${env:NAME}"` 在 `store.dsn`、`server.publicUrl`、`auth.apiKeys[].key/tenant`、`promptsDir`
+里可用；引用的变量不存在时**加载期报错**，不会静默变成空串。
+
+### 改提示词不用重建镜像
+
+`agents[].prompt` 指向一个 Markdown 文件（相对 `promptsDir`）。格式**与 agentia-harness 的
+agent 资产一致**（YAML frontmatter + 正文），所以同一份 `agents/report.md` 两侧都能读。
+改了文件之后调一次重载就生效：
+
+```bash
+curl -X POST http://127.0.0.1:8080/admin/reload \
+  -H "authorization: Bearer $AGENTIA_ADMIN_KEY"
+# {"ok":true,"changed":[{"agent":"report","before":"e98b7c107911","after":"49ec4cf4ae4c",...}],
+#  "unchanged":["billing"]}
+```
+
+四条刻意设计：
+
+- **显式重载，不 watch 文件**：编辑器写文件不是原子的，watch 会把「半写完的文件」当成一版
+  提示词；而在跑评测时那等于把中间态当成候选。什么时候生效必须是可审计的动作。
+- **先建新表再整体换**：文件坏了（缺失 / 空 / frontmatter 未闭合）时返回 400 且
+  **什么都不改**，不会留下「前两个 agent 新的、第三个还是旧的」这种中间态。
+- **换表之后引擎 handler 也跟着换**：提示词在 `createApp` 时烘焙，只换 registry 会让
+  `/v1/run` 继续用旧话术、而 `/agents/<id>/a2a` 已经是新的 —— 同一个服务两套行为。
+- **要 `admin` 角色**：管理面不能是鉴权后门。`auth.mode: "none"` 的匿名身份自带 admin。
 
 ## 鉴权三档
 
