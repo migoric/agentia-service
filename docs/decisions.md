@@ -57,14 +57,23 @@ per-run 的 system 覆盖（引擎侧能力），而不是继续往 user 里塞�
 见 `docs/a2a.md` §5。`parseApprovalReply` 是关键词判定，默认拒绝。
 需要精确审批的客户端应走引擎原生 `POST /tasks/:id/approve`。
 
-### 3. `tasks/get` 返回的 `contextId` 是占位
+### 3. `tasks/get` 的 `contextId`：已按任务记归属（2026-11-28 修）
 
-引擎的 `TaskRecord` 不存 `contextId`（它不认识这个协议概念），所以反查不了。
-`src/protocols/a2a/methods.ts` 的 `contextOf` 返回 `unknown#<agentId>` ——
-诚实标注「不知道」，而不是每次生成一个新 UUID（那会让客户端以为上下文变了）。
+引擎的 `TaskRecord` 不存 `contextId`（它不认识这个协议概念），这一点没变。原来的实现
+是返回 `unknown#<agentId>` 占位 —— 诚实，但没用。
 
-什么时候该修：需要跨请求追溯 context 时，在 `intent_session` 表加一列
-`task_id → context_id` 的反向索引（写入点已经在 `onDispatched` 里）。
+现在宿主自己记：`task_context(task_id → context_id, agent_id, tenant)`，`message/send`
+派发后写入，`tasks/get` / `tasks/cancel` / 带 taskId 的 `message/send` 都从这里反查。
+
+三个细节值得留在这里：
+
+- **按任务记，不按上下文记「最近一个」**。`intent_session.last_task_id` 只有一格，
+  上下文推进到第 3 轮之后，第 1 轮那个任务就查不到了；而 A2A 客户端会把 taskId 存起来
+  几小时后回来问。
+- **查不到仍回占位**。显式路由直投（`POST /agents/<id>/tasks`）本来就没有 A2A 上下文，
+  老数据也可能被 prune 掉。占位是稳定的（不是每次新 UUID），语义是「不知道」。
+- **顺带成了租户隔离的载体**：同一个表里的 `tenant` 让「别人的 taskId」表现为「不存在」
+  （与真不存在同码 —— 差别话术本身是租户线索）。
 
 ### 4. 意图层的 `intent.route` 事件里 `chosen` 是 `'(由 dispatch 决定)'`
 
@@ -75,15 +84,26 @@ per-run 的 system 覆盖（引擎侧能力），而不是继续往 user 里塞�
 什么时候该修：把 `onDispatched` 拿到的 `agentId` 回填进这个事件（需要把事件写入点
 从「run 结束后」挪到「dispatch 返回时」）。
 
-### 5. `message/stream` 是轮询，不是 trace 帧直出
+### 5. `message/stream` 走引擎的 `streamTask`，但**不转发 trace 帧**
 
-`streamTaskUpdates` 每 250ms 轮询一次 `runner.poll`，只在**状态变化**时发帧。
-理由：一次 run 的 trace 帧可能几百条，直接转发会让客户端收到大量无关事件，
-而且那是引擎内部形状（与 A2A 的 `status-update` 完全两套）。
+2026-11-28 从「每 250ms 轮询 `runner.poll`」改成事件驱动（引擎的 `streamTask`：
+先重放后实时、终态发 `end`、跨进程发 `unavailable`）。
 
-代价：状态变化的可见延迟最多 250ms；文本增量（逐字）拿不到，只有最终 artifact。
-什么时候该修：需要逐字流时，接引擎的 increment 事件出口（`traceEvents`），
-在 `map.ts` 里加一条 `status-update → text delta` 的翻译，而不是把原始帧透出去。
+为什么改：轮询实现里长任务三十秒只给客户端一句 `working`，中间调了哪些工具、哪一步
+失败了全落在两次 poll 的缝里。而引擎本来就有这条流，自己再轮一遍是重复实现，还更差。
+
+仍然**不转发 trace 帧原文**：一次 run 的帧可能几百条，直接透出去会让客户端收到大量
+无关事件，而且那是引擎内部形状（与 A2A 的 `status-update` 完全两套）。出口只有两样：
+
+- `status-update`：状态变化，外加「已调用 X 工具」这种一句人话（来自 `tool.output`
+  事件的翻译，见 `progressNote`）；
+- `artifact-update`：最终产物。
+
+保留的代价（如实记下）：**逐字增量仍然没有**。要做的话是接 `onText`（引擎的文本增量
+回调）在 run 级挂接，而不是在这条流上透 trace 帧 —— 两者的粒度差三个数量级。
+
+另一条保留的取舍：`input-required` 时**提前收流**（引擎不把 suspended 算终态，流会
+一直开着）。状态已经送到，客户端接下来会另发 `message/send`；挂着只是让连接白等。
 
 ### 6. 内部凭据是进程内随机值
 
@@ -95,6 +115,21 @@ per-run 的 system 覆盖（引擎侧能力），而不是继续往 user 里塞�
 
 容器里 `node` 是 1 号进程，SIGTERM 由它自己处理（`main.ts` 里注册了），所以现在是对的。
 但如果将来在容器里再拉子进程（比如 `resumePending` 起 worker），就需要一个 init 来收割僵尸。
+
+### 8. 指标与配额：两处「字段有、接线没有」
+
+2026-11-28 修的两个同形缺陷：
+
+- **`metricsSink()` 只被交给了 `createHttpHandler({ metrics })`**，而那个选项只决定
+  「谁来渲染 `/metrics` 文本」——记账必须让 trace 真的流过 `sinks`。症状：`/metrics`
+  打得开、格式正确、所有计数器恒为 0，没有任何报错。现在同一个 sink 既进 `sinks`
+  又做出口，集成测试断言「真跑一次数字会动」。
+- **`TenantContext.quota` 有类型、有注释，`assemble.ts` 从未赋值**。现在
+  `limits.tenantQuotas` 按租户覆盖，`eval-` 前缀（可配）有一份保守默认。
+
+判据是同一条：**不看字段在不在，看它有没有走到消费端**。同类事故在本仓出现过两次，
+在 agentia-harness 侧还有一次（`EvalCase.route`）。所以新增配置项时，测试断言要落在
+「调用方最终拿到的值」上，而不是「配置解析出来的对象」上。
 
 ---
 
