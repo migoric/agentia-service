@@ -124,8 +124,39 @@ export function agentMessage(
 
 export interface ToTaskOptions {
   contextId: string;
+  /** 实际生效的模型（客户端与 harness 用它判「两次跑分可比吗」） */
+  model: string;
   /** 挂起时把「待批的是什么」带出去，客户端才知道要 ask 什么 */
   suspendedHint?: string;
+}
+
+/**
+ * 任务的 token 用量（四类 + 合计 + 成本，成本可能缺席）。
+ *
+ * `costEstimate` 缺席有两种原因，都与「0 元」不同：模型不在价格表里、或端点没报计量。
+ * 所以它**不写 0** —— 客户端据此判断「这条成本能不能用于比较」。
+ */
+function usageOf(rec: TaskRecord):
+  | {
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheCreationTokens: number;
+      totalTokens: number;
+      costUsd?: number;
+    }
+  | undefined {
+  const u = rec.usageTotal ?? rec.result?.trace.totalUsage;
+  if (u === undefined) return undefined;
+  const total = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheCreationTokens;
+  return {
+    inputTokens: u.inputTokens,
+    outputTokens: u.outputTokens,
+    cacheReadTokens: u.cacheReadTokens,
+    cacheCreationTokens: u.cacheCreationTokens,
+    totalTokens: total,
+    ...(u.costEstimate !== undefined ? { costUsd: u.costEstimate } : {}),
+  };
 }
 
 /**
@@ -137,6 +168,7 @@ export interface ToTaskOptions {
 export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
   const state = toTaskState(rec.status);
   const timestamp = new Date(rec.finishedAt ?? rec.startedAt ?? rec.createdAt).toISOString();
+  const usage = usageOf(rec);
 
   const statusMessage =
     state === 'input-required' && opts.suspendedHint
@@ -155,7 +187,19 @@ export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
     metadata: {
       // 引擎侧读数原样带出去：客户端（与 harness）能据此算排队/执行时长
       status: rec.status,
+      model: opts.model,
       ...(rec.runId ? { runId: rec.runId } : {}),
+      /**
+       * 这次任务的 token 用量。
+       *
+       * 为什么必须带：harness 侧做「跨服务评测」时，回归门要靠 token 判「没变好还更贵」。
+       * 不回报的话每条的 tokens 只能是 0 —— 那让 token 判据静默失效，只剩通过率能比，
+       * 而「通过率一样但贵了一倍」恰恰是 RSI 最该拦住的一种退化。
+       *
+       * 优先 `usageTotal`（多段恢复任务的累计），它缺席时才退回本次 run 的 trace 用量：
+       * 一个任务可能被审批挂起过、跑了两段，只看最后一段会漏掉前半段的钱。
+       */
+      ...(usage !== undefined ? { usage } : {}),
       ...(rec.suspendedReason ? { suspendedReason: rec.suspendedReason } : {}),
       ...(rec.pendingApprovals && rec.pendingApprovals.length > 0
         ? { pendingApprovals: rec.pendingApprovals }

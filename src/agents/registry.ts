@@ -14,7 +14,7 @@
  */
 
 import type { AgentApp, SessionStore, TaskStore, TraceSink } from '@migor/agentia';
-import { AsyncRunner } from '@migor/agentia';
+import { AsyncRunner, resolveDefaultModel } from '@migor/agentia';
 import type { AgentDefinition } from '../agents/manifest.js';
 import { getAgentDefinition, listAgentIds } from '../agents/manifest.js';
 import type { AgentSelection, ServiceConfig } from '../config.js';
@@ -30,6 +30,15 @@ export interface AgentEntry {
   /** 装配好的 app —— 意图层与 OpenAI 兼容端点直接 `app.run()`（同步语义） */
   app: AgentApp;
   runner: AsyncRunner;
+  /**
+   * 这个 agent **实际生效**的模型。
+   *
+   * 必须用引擎的 `resolveDefaultModel()` 而不是 `def.defaultModel` 或
+   * `selection.model`：后两个是「声明」，而 agent 的 build 并不传 model —— 真正生效的是
+   * `AGENTIA_MODEL` env 或引擎缺省。A2A 把它报给客户端，harness 的评测报告也读它判
+   * 「两轮是不是同一个模型」—— 报错等于让人拿换了模型的两次跑分互相比。
+   */
+  model: string;
 }
 
 export interface RegistryOptions {
@@ -86,6 +95,7 @@ export class Registry {
         def,
         selection: sel,
         app,
+        model: resolveDefaultModel(),
         card: buildAgentCard({
           def,
           agentId: sel.id,

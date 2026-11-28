@@ -153,6 +153,19 @@ test('判据 19：tasks/get 能查到终态；tasks/cancel 打终态回 -32002',
   const got = await rpc({ base: svc.base, path: DIRECT, method: 'tasks/get', params: { id } });
   assert.equal(got.status, 200);
   assert.equal(stateOf(got.result), 'completed');
+
+  // token 用量必须结构化回报：harness 侧跨服务评测要靠它判「没变好还更贵」
+  const u = (got.result?.metadata as { usage?: { totalTokens?: number; inputTokens?: number } })
+    ?.usage;
+  assert.ok(u !== undefined, 'tasks/get 的 metadata 要带 usage');
+  assert.ok((u.totalTokens ?? 0) > 0, `totalTokens 应 > 0，收到 ${String(u.totalTokens)}`);
+  assert.ok((u.inputTokens ?? 0) > 0, 'inputTokens 应 > 0');
+
+  // 模型也要报：harness 的评测报告读它判「两次跑分可比吗」。
+  // 报错（比如把 `def.defaultModel` 当成生效模型）会让人拿换了模型的两次比高低
+  const model = (got.result?.metadata as { model?: string } | undefined)?.model;
+  assert.equal(typeof model, 'string', 'metadata 要带 model');
+  assert.ok((model as string).length > 0, 'model 不能是空串');
   // 归属按任务记（`task_context`），所以换一个进程/几小时后拿同一个 id 回来问，
   // 也能拿回**原来那个**上下文 —— 而不是 `unknown#billing` 这种占位
   assert.equal(got.result?.contextId, 'ctx-19', 'tasks/get 必须回真正的上下文');

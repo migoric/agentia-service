@@ -218,7 +218,11 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
               })
             : rec;
           return {
-            task: toA2ATask(settled, { contextId, suspendedHint: suspendHint(settled) }),
+            task: toA2ATask(settled, {
+              contextId,
+              model: deps.entry.model,
+              suspendedHint: suspendHint(settled),
+            }),
             action: decision.approved ? 'approved' : 'rejected',
           };
         } catch (err) {
@@ -242,7 +246,11 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
           })
         : rec;
       return {
-        task: toA2ATask(settled, { contextId, suspendedHint: suspendHint(settled) }),
+        task: toA2ATask(settled, {
+          contextId,
+          model: deps.entry.model,
+          suspendedHint: suspendHint(settled),
+        }),
         action: 'signaled',
       };
     }
@@ -250,7 +258,11 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
     if (state === 'working' || state === 'submitted') {
       // 在跑：不接受「插话」（引擎只对挂起态生效），如实回当前状态
       return {
-        task: toA2ATask(existing, { contextId, suspendedHint: suspendHint(existing) }),
+        task: toA2ATask(existing, {
+          contextId,
+          model: deps.entry.model,
+          suspendedHint: suspendHint(existing),
+        }),
         action: 'returned-existing',
       };
     }
@@ -273,7 +285,11 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
         })
       : prior;
     return {
-      task: toA2ATask(settled, { contextId, suspendedHint: suspendHint(settled) }),
+      task: toA2ATask(settled, {
+        contextId,
+        model: deps.entry.model,
+        suspendedHint: suspendHint(settled),
+      }),
       action: 'returned-existing',
     };
   }
@@ -313,7 +329,11 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
     : submitted;
 
   return {
-    task: toA2ATask(settled, { contextId, suspendedHint: suspendHint(settled) }),
+    task: toA2ATask(settled, {
+      contextId,
+      model: deps.entry.model,
+      suspendedHint: suspendHint(settled),
+    }),
     action: 'submitted',
   };
 }
@@ -324,7 +344,11 @@ export async function handleTasksGet(deps: A2ADeps, rawParams: unknown): Promise
   await assertOwnership(deps, id);
   const rec = await deps.entry.runner.poll(id);
   if (!rec) throw new RpcError(RpcErrorCode.TASK_NOT_FOUND, `任务不存在：${id}`);
-  return toA2ATask(rec, { contextId: await contextOf(deps, id), suspendedHint: suspendHint(rec) });
+  return toA2ATask(rec, {
+    contextId: await contextOf(deps, id),
+    model: deps.entry.model,
+    suspendedHint: suspendHint(rec),
+  });
 }
 
 export async function handleTasksCancel(deps: A2ADeps, rawParams: unknown): Promise<A2ATask> {
@@ -343,6 +367,7 @@ export async function handleTasksCancel(deps: A2ADeps, rawParams: unknown): Prom
     const rec = await deps.entry.runner.cancel(id);
     return toA2ATask(rec, {
       contextId: await contextOf(deps, id),
+      model: deps.entry.model,
       suspendedHint: suspendHint(rec),
     });
   } catch (err) {

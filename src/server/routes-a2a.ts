@@ -11,6 +11,7 @@
  */
 
 import type { TaskRecord, TraceSink } from '@migor/agentia';
+import { resolveDefaultModel } from '@migor/agentia';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AgentEntry } from '../agents/registry.js';
 import type { Principal } from '../auth/principal.js';
@@ -201,11 +202,25 @@ async function intentSend(
   // 意图层不产生 task：它产出的是一次派发的结果，作为 Message 返回（A2A 允许）
   const replyMsg: A2AMessage = agentMessage(outcome.result.finalText || '（调度器没有产出内容）', {
     contextId,
-    // 结构化地告诉客户端「谁答的」。正文里也常提到 agent 名字，但那是措辞，
-    // 拿它做评测读数会在模型换个说法时静默失真
-    ...(routed.agentId !== undefined
-      ? { metadata: { routedTo: routed.agentId, taskId: routed.taskId } }
-      : {}),
+    // 结构化地告诉客户端「谁答的」+「花了多少」。正文里也常提到 agent 名字，
+    // 但那是措辞，拿它做评测读数会在模型换个说法时静默失真
+    metadata: {
+      ...(routed.agentId !== undefined ? { routedTo: routed.agentId, taskId: routed.taskId } : {}),
+      // 意图层自己用的模型（与 agent 的 model 同源，都是引擎的缺省解析）
+      model: resolveDefaultModel(),
+      // 意图层自己这次 run 的用量（派单的判断成本）
+      usage: (() => {
+        const u = outcome.result.trace.totalUsage;
+        return {
+          inputTokens: u.inputTokens,
+          outputTokens: u.outputTokens,
+          cacheReadTokens: u.cacheReadTokens,
+          cacheCreationTokens: u.cacheCreationTokens,
+          totalTokens: u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheCreationTokens,
+          ...(u.costEstimate !== undefined ? { costUsd: u.costEstimate } : {}),
+        };
+      })(),
+    },
   });
   return {
     result: replyMsg,
