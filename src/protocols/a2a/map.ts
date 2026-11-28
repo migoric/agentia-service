@@ -20,6 +20,7 @@
  */
 
 import type { TaskRecord } from '@migor/agentia';
+import { toolCallsOf } from './tool-calls.js';
 
 export type A2ATaskState =
   | 'submitted'
@@ -169,6 +170,7 @@ export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
   const state = toTaskState(rec.status);
   const timestamp = new Date(rec.finishedAt ?? rec.startedAt ?? rec.createdAt).toISOString();
   const usage = usageOf(rec);
+  const toolCalls = toolCallsOf(rec);
 
   const statusMessage =
     state === 'input-required' && opts.suspendedHint
@@ -203,6 +205,14 @@ export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
       // 轮次：harness 报告里「跑了几轮」的读数。不报的话远程用例一律显示 0 轮，
       // 而那在人眼里像「什么都没跑」
       ...(rec.result?.iterations !== undefined ? { iterations: rec.result.iterations } : {}),
+      /**
+       * 这次调过哪些能力（技能 / 子 agent / MCP 工具），各几次、错几次。
+       *
+       * 不给它，远程 RSI 的归因就只能到「派给了哪个 agent」为止；多技能服务上
+       * 那一层不足以定位该改哪个文件（改主 system 是最省事也最没用的一步）。
+       * 缺席 = 拿不到（没 trace），不是「什么都没调」—— 空数组才是后者。
+       */
+      ...(toolCalls !== undefined ? { toolCalls } : {}),
       ...(rec.suspendedReason ? { suspendedReason: rec.suspendedReason } : {}),
       ...(rec.pendingApprovals && rec.pendingApprovals.length > 0
         ? { pendingApprovals: rec.pendingApprovals }
