@@ -204,6 +204,17 @@ async function intentSend(
   });
 
   const outcome = await app.run([{ role: 'user', content: text }], {
+    /**
+     * 意图层自己的会话历史。
+     *
+     * 不传的话 router 每轮都是「第一次见你」：一句「我刚才让你记住的是什么」会被它
+     * 当成孤立闲聊，然后**自己回答**（不进 dispatch）—— 2026-11-28 真机实测到这一幕：
+     * 直连模式下第二轮正确答出「成本控制」，走意图层却回「这是我们这段对话的第一句」。
+     *
+     * 会话 id 加 `#intent-router` 后缀，与子 agent 的 `${contextId}#${agentId}` 同构：
+     * 两者共用 contextId 但历史分开，否则 router 的调度推理会混进业务对话。
+     */
+    session: { store: ctx.stores.sessionStore, id: subSessionIdOf(contextId, 'intent-router') },
     labels: {
       tenant: principal.tenant,
       agent: 'intent-router',

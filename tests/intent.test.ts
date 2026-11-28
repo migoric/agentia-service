@@ -270,3 +270,22 @@ test('意图层不自己答题：业务结果只可能来自子 agent', async ()
     `意图层的回答必须来自 dispatch 的返回，收到：${text.slice(0, 200)}`,
   );
 });
+
+test('意图层把会话交给 router（不传时，孤立追问会被它当闲聊自己答）', async () => {
+  const ctxId = 'ctx-intent-session';
+  await rpc({
+    base: svc.base,
+    method: 'message/send',
+    params: textParams('帮我出一份报表', { contextId: ctxId }),
+  });
+  // 断言「引擎真的拿到了 session」——写入的 id 必须是 `${contextId}#intent-router`。
+  // 多轮**实际效果**不在这里验：路由与子 agent 的会话是另一层，靠真机的多轮用例
+  // （`<!-- turn -->`）覆盖，mock 模型的固定回答证明不了「它记住了上一轮」。
+  const history = svc.ctx.stores.sessionStore.load(`${ctxId}#intent-router`);
+  assert.ok(history.length > 0, 'router 这一轮的消息与回复应写进它自己的会话');
+  assert.equal(history[0]?.role, 'user', '第一条应是用户消息');
+  assert.ok(
+    history.some((m) => m.role === 'assistant'),
+    '回复也要写回（否则下一轮只看得到自己说过的话）',
+  );
+});
