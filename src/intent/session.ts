@@ -66,7 +66,10 @@ export function subSessionIdOf(contextId: string, agentId: string): string {
 export class MemoryIntentSessionStore implements IntentSessionStore {
   readonly #map = new Map<string, IntentBinding>();
   /** taskId → 归属。与 `#map` 分开存：一张表按上下文索引，一张按任务索引 */
-  readonly #tasks = new Map<string, { contextId: string; agentId: string; tenant: string }>();
+  readonly #tasks = new Map<
+    string,
+    { contextId: string; agentId: string; tenant: string; createdAt: number }
+  >();
 
   async get(contextId: string): Promise<IntentBinding | undefined> {
     return this.#map.get(contextId);
@@ -82,6 +85,7 @@ export class MemoryIntentSessionStore implements IntentSessionStore {
       contextId: binding.contextId,
       agentId: binding.agentId,
       tenant: binding.tenant,
+      createdAt: Date.now(),
     });
   }
 
@@ -116,6 +120,14 @@ export class MemoryIntentSessionStore implements IntentSessionStore {
     for (const [k, v] of this.#map) {
       if (v.updatedAt < cutoff) {
         this.#map.delete(k);
+        n += 1;
+      }
+    }
+    // `task_context` 是同一功能的第二张表（按任务记归属，`tasks/get` 用），
+    // 同样只增不减 —— 只清绑定表会让它单独长成最大的那张。
+    for (const [k, v] of this.#tasks) {
+      if (v.createdAt < cutoff) {
+        this.#tasks.delete(k);
         n += 1;
       }
     }
@@ -256,10 +268,13 @@ export class PgIntentSessionStore implements IntentSessionStore {
   }
 
   async prune(olderThanMs: number): Promise<number> {
-    const { rowCount } = await this.client.query(
-      'DELETE FROM intent_session WHERE updated_at < $1',
-      [Date.now() - olderThanMs],
-    );
-    return rowCount ?? 0;
+    const cutoff = Date.now() - olderThanMs;
+    // 两张表一起清：`intent_session`（上下文绑定）与 `task_context`（任务归属）。
+    // 它们都在请求路径上写、从来没人删 —— 只清一张等于把另一张留给未来。
+    const [bindings, tasks] = await Promise.all([
+      this.client.query('DELETE FROM intent_session WHERE updated_at < $1', [cutoff]),
+      this.client.query('DELETE FROM task_context WHERE created_at < $1', [cutoff]),
+    ]);
+    return (bindings.rowCount ?? 0) + (tasks.rowCount ?? 0);
   }
 }

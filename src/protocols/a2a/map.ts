@@ -137,7 +137,7 @@ export interface ToTaskOptions {
  * `costEstimate` 缺席有两种原因，都与「0 元」不同：模型不在价格表里、或端点没报计量。
  * 所以它**不写 0** —— 客户端据此判断「这条成本能不能用于比较」。
  */
-function usageOf(rec: TaskRecord):
+export function usageOf(rec: TaskRecord):
   | {
       inputTokens: number;
       outputTokens: number;
@@ -157,6 +157,32 @@ function usageOf(rec: TaskRecord):
     cacheCreationTokens: u.cacheCreationTokens,
     totalTokens: total,
     ...(u.costEstimate !== undefined ? { costUsd: u.costEstimate } : {}),
+  };
+}
+
+/**
+ * 意图入口回给客户端（与 harness）的**被派单任务读数**。
+ *
+ * 为什么单独抽出来：意图入口的响应是 `Message` 而不是 `Task`，它的 metadata 由
+ * `routes-a2a.ts` 手工拼 —— 此前只放了 router 自己那次 run 的 `usage`，被派单子任务的
+ * 用量与 `toolCalls` 一个都没带。于是远程评测（`eval --remote` 走意图入口时）的
+ * 成本只记调度成本、技能归因恒为空，报告看起来完全正常。
+ *
+ * 三项都是「拿不到就不写」：`usage` 缺席 = 不知道花了多少（不是 0 元），
+ * `toolCalls` 缺席 = 拿不到调用记录（不是「什么都没调」）。
+ */
+export function taskReadings(rec: TaskRecord): {
+  usage?: NonNullable<ReturnType<typeof usageOf>>;
+  toolCalls?: import('./tool-calls.js').ToolCallCount[];
+  iterations?: number;
+} {
+  const usage = usageOf(rec);
+  const toolCalls = toolCallsOf(rec);
+  const iterations = rec.result?.iterations;
+  return {
+    ...(usage !== undefined ? { usage } : {}),
+    ...(toolCalls !== undefined ? { toolCalls } : {}),
+    ...(iterations !== undefined ? { iterations } : {}),
   };
 }
 

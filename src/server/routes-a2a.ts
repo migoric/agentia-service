@@ -16,12 +16,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AgentEntry } from '../agents/registry.js';
 import type { Principal } from '../auth/principal.js';
 import { buildCapabilities } from '../intent/capability.js';
+import { candidateList, clarifyTurns } from '../intent/clarify.js';
 import type { DispatchDeps } from '../intent/dispatch.js';
 import { decideRoute } from '../intent/gate.js';
 import { createRouterApp } from '../intent/router.js';
 import { subSessionIdOf } from '../intent/session.js';
 import type { A2AMessage } from '../protocols/a2a/map.js';
-import { agentMessage, messageText } from '../protocols/a2a/map.js';
+import { agentMessage, messageText, taskReadings } from '../protocols/a2a/map.js';
 import type { A2ADeps } from '../protocols/a2a/methods.js';
 import {
   handleMessageSend,
@@ -42,6 +43,7 @@ import {
   rpcOk,
   toRpcError,
 } from '../protocols/a2a/rpc.js';
+import { quotaFromConfig, quotaOptions } from '../tenant/resolve.js';
 import type { ServiceContext } from './context.js';
 import { dispatchTimeoutMs, intentEnabled, maxClarifyTurns } from './context.js';
 
@@ -84,11 +86,16 @@ function entryFor(
 }
 
 function depsOf(ctx: ServiceContext, entry: AgentEntry, principal: Principal): A2ADeps {
+  const quota = quotaFromConfig(ctx.config, principal.tenant);
   return {
     entry,
     stores: ctx.stores,
     principal,
     waitTimeoutMs: dispatchTimeoutMs(ctx.config),
+    // 配额走唯一入口 `resolveQuota`：A2A 是业务主入口，不接这里 = 配额配置形同虚设
+    ...(quota !== undefined ? { quota } : {}),
+    // 标签与引擎 handler 同一口径：提示词 digest，而不是模型名
+    promptVersion: entry.prompt.digest ?? 'inline',
   };
 }
 
@@ -130,6 +137,29 @@ async function intentSend(
   const binding = await ctx.stores.intentStore.get(contextId);
   const turnSeq = (binding?.turnSeq ?? 0) + 1;
   const capabilities = buildCapabilities(candidates);
+
+  /**
+   * 澄清硬上限：已经问过 `maxClarifyTurns` 轮还没派出去，就列候选、**不再调模型**。
+   *
+   * 之前这个数只拼进 system prompt（`router.ts`），代码里没有计数 —— 模型想多问就多问，
+   * 而配置注释写的是「硬上限」。计数用路由会话历史（见 `intent/clarify.ts` 的理由）。
+   */
+  const routerSessionId = subSessionIdOf(contextId, 'intent-router');
+  const clarifyCap = maxClarifyTurns(ctx.config);
+  if ((await clarifyTurns(ctx.stores.sessionStore, routerSessionId)) >= clarifyCap) {
+    return {
+      result: agentMessage(candidateList(capabilities, clarifyCap), {
+        contextId,
+        metadata: {
+          // 与正常派单同一个结构化字段：客户端能区分「问满了」与「派单成功」
+          dispatch: { status: 'needs_input', reason: 'clarify_limit' },
+          candidates: capabilities.map((c) => c.id),
+        },
+      }),
+      action: 'intent:clarify_limit',
+      contextId,
+    };
+  }
   /**
    * 这次意图派单的**实际**结果（由 `onDispatched` 回填）。
    *
@@ -207,25 +237,64 @@ async function intentSend(
     sinks: [annotator, ...ctx.sinks],
   });
 
-  const outcome = await app.run([{ role: 'user', content: text }], {
-    /**
-     * 意图层自己的会话历史。
-     *
-     * 不传的话 router 每轮都是「第一次见你」：一句「我刚才让你记住的是什么」会被它
-     * 当成孤立闲聊，然后**自己回答**（不进 dispatch）—— 2026-11-28 真机实测到这一幕：
-     * 直连模式下第二轮正确答出「成本控制」，走意图层却回「这是我们这段对话的第一句」。
-     *
-     * 会话 id 加 `#intent-router` 后缀，与子 agent 的 `${contextId}#${agentId}` 同构：
-     * 两者共用 contextId 但历史分开，否则 router 的调度推理会混进业务对话。
-     */
-    session: { store: ctx.stores.sessionStore, id: subSessionIdOf(contextId, 'intent-router') },
-    labels: {
-      tenant: principal.tenant,
-      agent: 'intent-router',
-      turnSeq: String(turnSeq),
-      via: principal.via,
-    },
-  });
+  // 走服务级在飞账本：意图层是同步 `app.run`，不经过 runner，停机时 `runner.drain()`
+  // 不知道它存在 —— 不登记就会被进程退出掐断（还会被日志里的「引擎已排空」掩盖）。
+  const outcome = await ctx.trackRun(() =>
+    app.run([{ role: 'user', content: text }], {
+      /**
+       * 意图层自己的会话历史。
+       *
+       * 不传的话 router 每轮都是「第一次见你」：一句「我刚才让你记住的是什么」会被它
+       * 当成孤立闲聊，然后**自己回答**（不进 dispatch）—— 2026-11-28 真机实测到这一幕：
+       * 直连模式下第二轮正确答出「成本控制」，走意图层却回「这是我们这段对话的第一句」。
+       *
+       * 会话 id 加 `#intent-router` 后缀，与子 agent 的 `${contextId}#${agentId}` 同构：
+       * 两者共用 contextId 但历史分开，否则 router 的调度推理会混进业务对话。
+       */
+      session: { store: ctx.stores.sessionStore, id: subSessionIdOf(contextId, 'intent-router') },
+      labels: {
+        tenant: principal.tenant,
+        agent: 'intent-router',
+        turnSeq: String(turnSeq),
+        via: principal.via,
+      },
+      // 调度本身也是这个租户的花费，同样受配额约束（而不是只有子任务受约束）
+      ...quotaOptions(quotaFromConfig(ctx.config, principal.tenant)),
+    }),
+  );
+
+  /**
+   * 被派单任务的读数（usage / toolCalls / iterations）。
+   *
+   * 意图入口返回的是 `Message` 而不是 `Task`，但评测与计费要看的是「这一单派出去之后
+   * 花了多少、调了哪些能力」，不是「调度器自己花了多少」。此前 metadata.usage 只报
+   * router 自己那一份、`toolCalls` 完全没有 —— harness 的远程成本门与技能归因因此
+   * 系统性失真，而报告看起来完全正常。
+   */
+  const dispatched =
+    routed.agentId !== undefined && routed.taskId !== undefined
+      ? { agentId: routed.agentId, taskId: routed.taskId }
+      : undefined;
+  const readings: Partial<ReturnType<typeof taskReadings>> =
+    dispatched === undefined
+      ? {}
+      : await (async () => {
+          const entry = ctx.registry.get(dispatched.agentId);
+          if (entry === undefined) return {};
+          const rec = await entry.runner.poll(dispatched.taskId);
+          return rec === undefined ? {} : taskReadings(rec);
+        })();
+  const routerUsage = (() => {
+    const u = outcome.result.trace.totalUsage;
+    return {
+      inputTokens: u.inputTokens,
+      outputTokens: u.outputTokens,
+      cacheReadTokens: u.cacheReadTokens,
+      cacheCreationTokens: u.cacheCreationTokens,
+      totalTokens: u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheCreationTokens,
+      ...(u.costEstimate !== undefined ? { costUsd: u.costEstimate } : {}),
+    };
+  })();
 
   // 意图层不产生 task：它产出的是一次派发的结果，作为 Message 返回（A2A 允许）
   const replyMsg: A2AMessage = agentMessage(outcome.result.finalText || '（调度器没有产出内容）', {
@@ -247,20 +316,15 @@ async function intentSend(
             },
           }
         : {}),
-      // 意图层自己这次 run 的轮次（远程评测的报告要读）
-      iterations: outcome.result.iterations,
-      // 意图层自己这次 run 的用量（派单的判断成本）
-      usage: (() => {
-        const u = outcome.result.trace.totalUsage;
-        return {
-          inputTokens: u.inputTokens,
-          outputTokens: u.outputTokens,
-          cacheReadTokens: u.cacheReadTokens,
-          cacheCreationTokens: u.cacheCreationTokens,
-          totalTokens: u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheCreationTokens,
-          ...(u.costEstimate !== undefined ? { costUsd: u.costEstimate } : {}),
-        };
-      })(),
+      // 轮次与用量：**被派单任务**的优先。没有任务（没派出去 / 查询失败）才退回
+      // 调度器自己那份，并用 `usageSource` 明确说是哪一份 —— 两种成本混在一起，
+      // 「这条用例贵了」就永远归因不到「是模型变贵了还是调度层在烧钱」。
+      iterations: readings.iterations ?? outcome.result.iterations,
+      usage: readings.usage ?? routerUsage,
+      usageSource: readings.usage !== undefined ? 'task' : 'router',
+      ...(readings.toolCalls !== undefined ? { toolCalls: readings.toolCalls } : {}),
+      // 调度成本单独留一份（诊断「意图层的额外开销」时不用再翻 trace）
+      routerUsage,
     },
   });
   return {
@@ -272,6 +336,12 @@ async function intentSend(
 
 export function registerA2ARoutes(app: FastifyInstance, ctx: ServiceContext): void {
   async function rpc(req: FastifyRequest, reply: FastifyReply, explicitAgentId?: string) {
+    // 停机中不再接单：503 是「稍后重试」，客户端能据此退避；此前 A2A 会一路走到
+    // runner.submit 抛错，回成 JSON-RPC -32603「内部错误」—— 客户端会当成服务坏了，
+    // 而真正该做的是重试到别的副本。
+    if (ctx.isDraining()) {
+      return reply.status(503).send({ error: '服务正在停机，请稍后重试' });
+    }
     const body = req.body;
     let rpcId: RpcId = null;
     try {
@@ -291,11 +361,22 @@ export function registerA2ARoutes(app: FastifyInstance, ctx: ServiceContext): vo
             const entry = entryFor(ctx, explicitAgentId, principal);
             const sent = await handleMessageSend(depsOf(ctx, entry, principal), parsed.params);
             result = sent.task;
-            req.log.info({ agent: entry.id, action: sent.action }, 'a2a message/send');
+            req.log.info(
+              {
+                agent: entry.id,
+                action: sent.action,
+                tenant: principal.tenant,
+                subject: principal.subject,
+              },
+              'a2a message/send',
+            );
           } else {
             const sent = await intentSend(ctx, principal, parsed.params);
             result = sent.result;
-            req.log.info({ action: sent.action }, 'a2a message/send (intent entry)');
+            req.log.info(
+              { action: sent.action, tenant: principal.tenant, subject: principal.subject },
+              'a2a message/send (intent entry)',
+            );
           }
           break;
         }

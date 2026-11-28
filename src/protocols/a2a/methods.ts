@@ -45,6 +45,16 @@ export interface A2ADeps {
   waitTimeoutMs: number;
   /** 轮询间隔 */
   pollMs?: number;
+  /**
+   * 租户预算（`resolveQuota` 的唯一出口）。
+   *
+   * A2A 是业务主入口，此前 `runner.submit` 完全没带 `maxCostUsd/maxTotalTokens` ——
+   * 于是 `limits.tenantQuotas` 与 `eval-` 默认配额只对引擎原生 `/run` `/tasks` 生效，
+   * 对真正的业务流量不生效（配置写着有顶、账单上没有顶）。
+   */
+  quota?: { maxCostUsd?: number; maxTotalTokens?: number };
+  /** 提交时写进 trace 的提示词版本（digest）；与引擎 handler 同一口径 */
+  promptVersion: string;
 }
 
 function sha1(s: string): string {
@@ -303,10 +313,14 @@ export async function handleMessageSend(deps: A2ADeps, rawParams: unknown): Prom
         labels: {
           tenant: deps.principal.tenant,
           agent: agentId,
-          promptVersion: deps.entry.selection.model ?? deps.entry.def.defaultModel ?? 'default',
+          promptVersion: deps.promptVersion,
           turnSeq: String(turnSeq),
           via: deps.principal.via,
         },
+        ...(deps.quota?.maxCostUsd !== undefined ? { maxCostUsd: deps.quota.maxCostUsd } : {}),
+        ...(deps.quota?.maxTotalTokens !== undefined
+          ? { maxTotalTokens: deps.quota.maxTotalTokens }
+          : {}),
       },
     },
   );

@@ -34,6 +34,17 @@ export interface ServiceContext {
    */
   reload(): ReloadSummary;
   /**
+   * 把一次**同步 run**（不走 runner 的那些：OpenAI 兼容端点、意图层 router）登记进
+   * 服务级在飞账本，`drain()` 会等它们收口。
+   *
+   * 为什么必须有：这两条路径直接 `app.run()`，不经过 `AsyncRunner` —— `runner.drain()`
+   * 根本不知道它们存在。停机时它们会被进程退出直接掐断，而日志只会写「引擎已排空」。
+   * 走这个包装不改变任何执行语义（只是记一笔），成本是一次 Map 增删。
+   */
+  trackRun<T>(fn: () => Promise<T>): Promise<T>;
+  /** 本进程此刻有多少条同步 run 在飞（`/admin/health` 的可读出口） */
+  readonly syncInFlight: number;
+  /**
    * 全局 trace 出口。意图层的 router app 是**每请求新建**的（工具要闭包本次 context），
    * 它不在 registry 里，所以拿不到 registry 构造时那批 sinks —— 必须在这里显式带上，
    * 否则「意图层的 run 在 trace 里根本不存在」（判据 25 就无从查起）。
