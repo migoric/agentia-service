@@ -29,6 +29,13 @@ export interface BuildContext {
   sinks?: TraceSink[];
   maxCostUsd?: number;
   maxTotalTokens?: number;
+  /**
+   * 覆盖内联 system（来自 `agents[].prompt` 指向的文件）。
+   *
+   * 用「覆盖」而不是「取代」：没有 `prompt` 配置的部署行为逐字节不变，
+   * 而那份内联文案仍然是**文档与兜底** —— 它是「这个 agent 该干什么」的最后一份说明。
+   */
+  system?: string;
 }
 
 export interface AgentDefinition {

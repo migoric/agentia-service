@@ -12,6 +12,7 @@ import { randomBytes } from 'node:crypto';
 import type { HttpHandler, TraceSink } from '@migor/agentia';
 import { createHttpHandler, jsonlTraceSink, metricsSink } from '@migor/agentia';
 import type { FastifyInstance } from 'fastify';
+import type { AgentEntry } from './agents/registry.js';
 import { Registry } from './agents/registry.js';
 import { createAuthenticator } from './auth/index.js';
 import type { ServiceConfig } from './config.js';
@@ -22,6 +23,7 @@ import { buildFastify } from './server/app.js';
 import type { ServiceContext } from './server/context.js';
 import { mountEngine } from './server/engine-mount.js';
 import { registerA2ARoutes } from './server/routes-a2a.js';
+import { registerAdminRoutes } from './server/routes-admin.js';
 import { registerDiscoveryRoutes } from './server/routes-discovery.js';
 import { registerOpenAIRoutes } from './server/routes-openai.js';
 import { createStores } from './store/index.js';
@@ -38,7 +40,18 @@ export interface AssembleOptions {
 export interface Assembled {
   app: FastifyInstance;
   ctx: ServiceContext;
-  engineHandler: HttpHandler;
+  /**
+   * **当前**默认 agent 的引擎 handler。是函数而不是值：重载会把默认 agent 的
+   * app/runner 整个换掉，持有旧值的一方（停机流程）会对一个已经不接单的实例喊排空。
+   */
+  engineHandler(): HttpHandler;
+  /**
+   * 排空：当前 handler + **重载换下来的旧 runner**。
+   *
+   * 只排当前那个是不够的：重载时正在跑的任务还挂在旧 runner 上，它们的 `drain` 没人等，
+   * 进程就退了 —— 表现是「重启后少了几条任务」，而日志写着 `drained:true`。
+   */
+  drain(opts: { timeoutMs: number }): Promise<boolean>;
   /** 标 draining（`/readyz` 立刻 503），供停机与测试用 */
   markDraining(): void;
   /** 关干净的顺序：Fastify → store → 假模型 */
@@ -124,41 +137,66 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
     queue,
     readiness,
     isDraining: () => draining,
+    reload: () => {
+      const before = registry.list();
+      const summary = registry.reload();
+      const changed = new Set(summary.changed.map((c) => c.agent));
+      for (const entry of before) {
+        if (!changed.has(entry.id)) continue;
+        if (entry.runner.inFlight > 0) retired.push(entry);
+      }
+      engineHandler = buildEngineHandler();
+      return summary;
+    },
     sinks,
   };
 
   // 引擎 handler 只绑 default agent（`serve` 一个 handler 只能一个 app）。
   // 其它 agent 由 A2A 直连路由各自调 `app.run` —— 见 routes-a2a.ts。
-  const defaultEntry = registry.defaultEntry();
-  const engineHandler = createHttpHandler(defaultEntry.app, {
-    runner: defaultEntry.runner,
-    ...(config.server.maxBodyBytes !== undefined
-      ? { maxBodyBytes: config.server.maxBodyBytes }
-      : {}),
-    ...(config.limits?.maxConcurrentRuns !== undefined
-      ? { maxConcurrentRuns: config.limits.maxConcurrentRuns }
-      : {}),
-    authenticate: (req) => authenticate(req),
-    resolveRunOptions: makeResolveRunOptions({
-      defaultAgentId: defaultEntry.id,
-      defaultPromptVersion:
-        defaultEntry.selection.model ?? defaultEntry.def.defaultModel ?? 'default',
-      // 配额以前只有类型、没有接线（`TenantContext.quota` 从没被赋值）—— 那是
-      // 最坏的一种配置：字段存在、文档写着、实际不生效。这里把它接上。
-      ...(config.limits?.tenantQuotas !== undefined
-        ? { tenantQuotas: config.limits.tenantQuotas }
+  /**
+   * 造一个绑当前默认 agent 的引擎 handler。重载后要重造 —— 它把 app 与 runner 绑死了。
+   *
+   * `promptVersion` 标签取**提示词 digest**（没有文件时是 `inline`）。它原来放的是模型名，
+   * 那是个纯粹的错标：一个叫 promptVersion 的字段里放着 `claude-sonnet-4-5`，
+   * 于是「换了提示词」在 trace 里根本看不出来，而「换了模型」看起来像换了提示词。
+   */
+  const buildEngineHandler = (): HttpHandler => {
+    const entry = registry.defaultEntry();
+    return createHttpHandler(entry.app, {
+      runner: entry.runner,
+      ...(config.server.maxBodyBytes !== undefined
+        ? { maxBodyBytes: config.server.maxBodyBytes }
         : {}),
-      ...(config.limits?.evalTenantPrefix !== undefined
-        ? { evalTenantPrefix: config.limits.evalTenantPrefix }
+      ...(config.limits?.maxConcurrentRuns !== undefined
+        ? { maxConcurrentRuns: config.limits.maxConcurrentRuns }
         : {}),
-    }),
-    authorizeTask: makeAuthorizeTask(),
-    resolveApprovalActor: makeApprovalActor(),
-    // 出口：把同一个 sink 交给 handler 渲染（记账走上面那次 `sinks.push`）
-    metrics,
-    // 内部异常原文不回给调用方（内部拓扑不外泄）
-    exposeErrors: false,
-  });
+      authenticate: (req) => authenticate(req),
+      resolveRunOptions: makeResolveRunOptions({
+        defaultAgentId: entry.id,
+        defaultPromptVersion: entry.prompt.digest ?? 'inline',
+        // 配额以前只有类型、没有接线（`TenantContext.quota` 从没被赋值）—— 那是
+        // 最坏的一种配置：字段存在、文档写着、实际不生效。这里把它接上。
+        ...(config.limits?.tenantQuotas !== undefined
+          ? { tenantQuotas: config.limits.tenantQuotas }
+          : {}),
+        ...(config.limits?.evalTenantPrefix !== undefined
+          ? { evalTenantPrefix: config.limits.evalTenantPrefix }
+          : {}),
+      }),
+      authorizeTask: makeAuthorizeTask(),
+      resolveApprovalActor: makeApprovalActor(),
+      // 出口：把同一个 sink 交给 handler 渲染（记账走上面那次 `sinks.push`）
+      metrics,
+      // 内部异常原文不回给调用方（内部拓扑不外泄）
+      exposeErrors: false,
+    });
+  };
+  let engineHandler = buildEngineHandler();
+  /**
+   * 重载换下来的、**当时还有在飞任务**的 entry。停机时要一起排空。
+   * 没有在飞任务的不留：留一堆空 runner 只会让排空循环变长，且迟早有人问「这些是干嘛的」。
+   */
+  const retired: AgentEntry[] = [];
 
   const app = buildFastify({
     bodyLimitBytes: config.server.maxBodyBytes ?? 2 * 1024 * 1024,
@@ -182,20 +220,33 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
 
   // ② 引擎路由挂载（onRequest 里 hijack —— 不能用 all('/*')，见 engine-mount.ts）
   mountEngine(app, {
-    handler: engineHandler,
+    getHandler: () => engineHandler,
     onError: (err) => {
       app.log.error({ err }, '引擎 handler 抛错');
     },
   });
 
   registerDiscoveryRoutes(app, ctx);
+  // 管理面（提示词查看 / 重载）：非引擎路径，所以上面那个 onRequest 鉴权钩子已经覆盖
+  registerAdminRoutes(app, ctx);
   registerA2ARoutes(app, ctx);
   registerOpenAIRoutes(app, ctx);
 
   return {
     app,
     ctx,
-    engineHandler,
+    engineHandler: () => engineHandler,
+    drain: async ({ timeoutMs }) => {
+      const deadline = Date.now() + timeoutMs;
+      const current = await engineHandler.drain({ timeoutMs });
+      for (const entry of retired) {
+        const left = deadline - Date.now();
+        if (left <= 0) return false;
+        if (!(await entry.runner.drain({ timeoutMs: left }))) return false;
+      }
+      retired.length = 0;
+      return current;
+    },
     markDraining: () => {
       draining = true;
     },

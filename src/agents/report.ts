@@ -54,8 +54,10 @@ export const reportAgent: AgentDefinition = {
       name: 'report',
       providers: [{ provide: 'report-tools', useClass: ReportTools }],
       system:
+        // 提示词文件优先（`agents[].prompt`）；没有就用手写默认
+        ctx.system ??
         '你是报告助手。用户要写报告、列大纲、整理材料结构时，用 draft_report 生成结构，' +
-        '再基于它写正文。不要凭空编造数据；缺数据就明说缺什么。',
+          '再基于它写正文。不要凭空编造数据；缺数据就明说缺什么。',
       ...(ctx.sinks ? { sinks: ctx.sinks } : {}),
       ...(ctx.maxCostUsd !== undefined ? { maxCostUsd: ctx.maxCostUsd } : {}),
       ...(ctx.maxTotalTokens !== undefined ? { maxTotalTokens: ctx.maxTotalTokens } : {}),

@@ -16,6 +16,7 @@
  */
 
 import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 
 /** 出现即拒的键：它们是「逻辑」的语法标记，不是装配。 */
 const LOGIC_KEYS = new Set([
@@ -44,6 +45,15 @@ export interface AgentSelection {
   maxTotalTokens?: number;
   /** 缺省 true；false = 留在 manifest 里但不对外暴露（灰度 / 下线用） */
   enabled?: boolean;
+  /**
+   * 系统提示词文件（相对 `promptsDir`，没配 `promptsDir` 时相对工程根）。
+   *
+   * 给了就**覆盖** manifest 里 `build()` 的内联 system。存在两个理由：
+   * ① 改提示词不必重新构建镜像（业务常态）；② 与 harness 的资产目录共用同一个卷时，
+   * RSI 改完文件 + 调一次重载，改的才是**远程真正生效的那份**。
+   * 文件缺失 / 空文件在**启动期**就失败，不拖到第一次请求。
+   */
+  prompt?: string;
 }
 
 export interface ApiKeyEntry {
@@ -136,6 +146,16 @@ export interface ServiceConfig {
     evalTenantPrefix?: string;
   };
   agents: AgentSelection[];
+  /** 提示词文件根目录（`agents[].prompt` 相对它解析）；支持 `"${env:X}"` */
+  promptsDir?: string;
+  /**
+   * 配置文件所在目录。`loadConfig` 填它，`parseConfig` 不填（后者没有文件做参照）。
+   *
+   * 存在的唯一理由是相对路径的解析基准：`promptsDir: "./prompts"` 在容器里必须相对
+   * 「配置所在目录」而不是进程 cwd —— cwd 取决于编排器怎么起进程，那不是一个能写进
+   * 文档的契约。
+   */
+  root?: string;
   intent?: IntentConfig;
 }
 
@@ -220,12 +240,34 @@ export function parseConfig(raw: unknown): ServiceConfig {
     if (typeof a.id !== 'string' || a.id.length === 0) {
       throw new ConfigError(`agents[${i}].id 必须是非空字符串`);
     }
+    // 拼错的键必须响亮：`promts` 被静默忽略 ⇒ 人以为提示词外置生效了，
+    // 而实际跑的还是代码里的内联默认 —— 这类「配了但没生效」最难查
+    const AGENT_KEYS = [
+      'id',
+      'default',
+      'model',
+      'maxCostUsd',
+      'maxTotalTokens',
+      'enabled',
+      'prompt',
+    ] as const;
+    for (const key of Object.keys(a)) {
+      if (!(AGENT_KEYS as readonly string[]).includes(key)) {
+        throw new ConfigError(`agents[${i}] 不认识 "${key}"（可用: ${AGENT_KEYS.join(', ')}）`);
+      }
+    }
     const sel: AgentSelection = { id: a.id };
     if (typeof a.default === 'boolean') sel.default = a.default;
     if (typeof a.model === 'string') sel.model = a.model;
     if (typeof a.maxCostUsd === 'number') sel.maxCostUsd = a.maxCostUsd;
     if (typeof a.maxTotalTokens === 'number') sel.maxTotalTokens = a.maxTotalTokens;
     if (typeof a.enabled === 'boolean') sel.enabled = a.enabled;
+    if (a.prompt !== undefined) {
+      if (typeof a.prompt !== 'string' || a.prompt.trim() === '') {
+        throw new ConfigError(`agents[${i}].prompt 必须是非空字符串（相对路径）`);
+      }
+      sel.prompt = a.prompt.trim();
+    }
     return sel;
   });
 
@@ -313,6 +355,20 @@ export function parseConfig(raw: unknown): ServiceConfig {
     limits.evalTenantPrefix = evalPrefix;
   }
 
+  const rawPromptsDir = o.promptsDir;
+  let promptsDir: string | undefined;
+  if (rawPromptsDir !== undefined) {
+    if (typeof rawPromptsDir !== 'string' || rawPromptsDir.trim() === '') {
+      throw new ConfigError('promptsDir 必须是非空字符串（相对工程根或绝对路径）');
+    }
+    promptsDir = expandEnv(rawPromptsDir).trim();
+  }
+  if (promptsDir === undefined && agents.some((a) => a.prompt !== undefined)) {
+    // 不配 promptsDir 也能工作（相对工程根解析），但那种情况下「共享卷」不可能成立，
+    // 而 agents[].prompt 的主要用途就是共享卷 —— 说清楚，别让人猜
+    // （不报错：单机场景下相对根目录是合理的默认）
+  }
+
   const maxBodyBytes = server.maxBodyBytes;
   if (maxBodyBytes !== undefined && (typeof maxBodyBytes !== 'number' || maxBodyBytes <= 0)) {
     throw new ConfigError(`server.maxBodyBytes 必须是正数，收到 ${String(maxBodyBytes)}`);
@@ -331,6 +387,7 @@ export function parseConfig(raw: unknown): ServiceConfig {
       ...(typeof store?.sessionTable === 'string' ? { sessionTable: store.sessionTable } : {}),
     },
     ...(Object.keys(limits).length > 0 ? { limits } : {}),
+    ...(promptsDir !== undefined ? { promptsDir } : {}),
     agents,
     ...(intent ? { intent } : {}),
   };
@@ -453,5 +510,6 @@ export async function loadConfig(path: string): Promise<ServiceConfig> {
   } catch (err) {
     throw new ConfigError(`${path} 不是合法 JSON：${(err as Error).message}`);
   }
-  return parseConfig(raw);
+  const cfg = parseConfig(raw);
+  return { ...cfg, root: dirname(resolve(path)) };
 }

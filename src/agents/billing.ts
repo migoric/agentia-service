@@ -123,8 +123,10 @@ export const billingAgent: AgentDefinition = {
       name: 'billing',
       providers: [{ provide: 'billing-tools', useClass: BillingTools }],
       system:
+        // 提示词文件优先（`agents[].prompt`）；没有就用手写默认
+        ctx.system ??
         '你是账单助手。查票用 lookup_invoice；用户要求退款且票号金额都确认过时用 issue_refund。' +
-        '退款是不可逆动作，调用前必须复述一遍「退哪张、退多少、为什么」。',
+          '退款是不可逆动作，调用前必须复述一遍「退哪张、退多少、为什么」。',
       ...(ctx.sinks ? { sinks: ctx.sinks } : {}),
       ...(ctx.maxCostUsd !== undefined ? { maxCostUsd: ctx.maxCostUsd } : {}),
       ...(ctx.maxTotalTokens !== undefined ? { maxTotalTokens: ctx.maxTotalTokens } : {}),

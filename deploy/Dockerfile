@@ -27,6 +27,9 @@ COPY --from=build /app/dist ./dist
 # `--chmod=0644` 不能省：非 root 运行（USER node）时，若 COPY 进来的文件带着
 # 上传工具留下的 0600，容器会以「EACCES: permission denied, open './service.json'」
 # 无限重启 —— 镜像里看得见文件、却读不了。
+# 提示词随镜像走（`service.json` 的 `promptsDir` 指过来）。运行时也可以把它挂掉换成
+# 宿主目录 —— 那才是「改提示词不重建镜像」的形态，见 deploy/README.md。
+COPY --chmod=0644 prompts ./prompts
 COPY --chmod=0644 deploy/service.docker.json ./service.json
 COPY --chmod=0644 service.example.json ./service.example.json
 COPY --chmod=0644 package.json ./

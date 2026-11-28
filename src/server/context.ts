@@ -6,7 +6,7 @@
  */
 
 import type { TraceSink } from '@migor/agentia';
-import type { Registry } from '../agents/registry.js';
+import type { Registry, ReloadSummary } from '../agents/registry.js';
 import type { Authenticate } from '../auth/index.js';
 import type { ServiceConfig } from '../config.js';
 import type { ContextQueue } from '../intent/queue.js';
@@ -24,6 +24,15 @@ export interface ServiceContext {
   readiness(): Promise<{ ok: boolean; detail?: string }>;
   /** 优雅停机状态（hijack 后引擎自己会看 draining，这里只是给 /readyz 用） */
   isDraining(): boolean;
+  /**
+   * 重读提示词文件并换表，返回谁改了。
+   *
+   * 放在 ctx 而不是直接调 `registry.reload()`：换表之后**引擎 handler 也得跟着换**
+   * （它绑的是默认 agent 的 app/runner）。只换 registry 不换 handler 的话，`/v1/run`
+   * 会继续用旧提示词，而 `/agents/<id>/a2a` 已经是新的 —— 同一个服务两套行为，
+   * 排查时几乎不可能想到。
+   */
+  reload(): ReloadSummary;
   /**
    * 全局 trace 出口。意图层的 router app 是**每请求新建**的（工具要闭包本次 context），
    * 它不在 registry 里，所以拿不到 registry 构造时那批 sinks —— 必须在这里显式带上，

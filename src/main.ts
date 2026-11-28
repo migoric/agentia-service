@@ -5,7 +5,7 @@
  *
  * 停机顺序是有讲究的（顺序错了会「重启一次丢一批任务」）：
  *   ① 标 `draining`（`/readyz` 立刻 503）→ ② 等一个短窗口让 LB 摘流量
- *   → ③ `handler.drain()` 等引擎在飞请求收口 → ④ 关 Fastify → ⑤ 关连接池
+ *   → ③ `svc.drain()` 等引擎在飞请求收口（含重载换下来的旧 runner） → ④ 关 Fastify → ⑤ 关连接池
  *
  * ① 与 ③ 之间那个窗口不能省：`/readyz` 变 503 到 LB 真的不再转发之间有几秒，
  * 这期间进来的请求如果被 ③ 掐掉，客户端拿到的是连接重置而不是「稍后重试」。
@@ -55,7 +55,7 @@ async function main(): Promise<void> {
     await new Promise((r) => setTimeout(r, SHUTDOWN_GRACE_MS));
 
     try {
-      const ok = await svc.engineHandler.drain({ timeoutMs: DRAIN_TIMEOUT_MS });
+      const ok = await svc.drain({ timeoutMs: DRAIN_TIMEOUT_MS });
       app.log.info({ drained: ok }, '引擎已排空');
     } catch (err) {
       app.log.error({ err }, '引擎排空失败');

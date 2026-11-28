@@ -21,8 +21,14 @@ export function isEnginePath(url: string): boolean {
 }
 
 export interface MountEngineOptions {
-  /** `createHttpHandler(app, opts)` 的返回值 */
-  handler: HttpHandler;
+  /**
+   * 取当前该用的 `createHttpHandler(app, opts)` 返回值。
+   *
+   * 是个函数而不是值，因为**重载会换掉默认 agent 的 app/runner**：handler 在
+   * `createHttpHandler` 那一刻就绑死了 app 与 runner，重载后必须换一个新的。
+   * 传值就只能重启进程，而「不重启改提示词」正是这个功能的全部意义。
+   */
+  getHandler: () => HttpHandler;
   /** 已 hijack 之后 handler 抛错时的兜底（响应还没开始写才写 500） */
   onError?: (err: unknown) => void;
 }
@@ -36,7 +42,7 @@ export function mountEngine(app: FastifyInstance, opts: MountEngineOptions): voi
     // 交还原始 socket：之后 Fastify 不再碰这个响应
     reply.hijack();
     try {
-      const out = opts.handler(req.raw, reply.raw);
+      const out = opts.getHandler()(req.raw, reply.raw);
       if (out && typeof (out as Promise<unknown>).then === 'function') {
         (out as Promise<unknown>).catch((err: unknown) => {
           opts.onError?.(err);

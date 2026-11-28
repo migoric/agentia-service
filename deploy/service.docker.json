@@ -17,7 +17,11 @@
     "maxQueued": 32,
     "maxConcurrentRuns": 16
   },
-  "agents": [{ "id": "report", "default": true }, { "id": "billing" }],
+  "promptsDir": "prompts",
+  "agents": [
+    { "id": "report", "default": true, "prompt": "report.md" },
+    { "id": "billing", "prompt": "billing.md" }
+  ],
   "intent": {
     "enabled": true,
     "maxClarifyTurns": 3,
