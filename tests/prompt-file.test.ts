@@ -67,6 +67,42 @@ describe('prompt-file', () => {
     assert.equal(a.digest, b.digest);
     assert.notEqual(a.digest, c.digest);
   });
+
+  // 跨仓锚点：这些值与 agentia-harness `tests/remote-stage.test.ts` 的同名测试**钉的是
+  // 同一组数**。算法是 sha256(trim(正文)) 取 hex 前 12 位 —— 任何一侧改了算法，本测试
+  // 在那一侧就会红，而不是等远程预检一直报「不一致」才被发现。
+  it('digest 固定向量（与 harness 侧钉同一组值）', () => {
+    assert.equal(loadPromptFile(file('你好')).digest, '670d9743542c');
+    assert.equal(loadPromptFile(file('hello world')).digest, 'b94d27b9934d');
+    assert.equal(loadPromptFile(file('agentia 跨仓对账')).digest, '1ac6d1f79cf8');
+    // 首尾空白被 trim 是算法的一部分，也钉死（frontmatter + 空行结尾的常见形状）
+    assert.equal(loadPromptFile(file('---\nname: x\n---\n\n你好\n')).digest, '670d9743542c');
+  });
+
+  // 跨仓格式锚点：这份夹具与 agentia-harness `tests/assets.test.ts` 里的是**同一份文本、
+  // 同一个期望正文**。两仓各有一份 frontmatter 解析器（刻意不引转换层），保真的机制
+  // 就是这组钉死的「同一文件 ⇒ 同一正文」。改切分规则（分隔行、trim 口径）前先看另
+  // 一侧是否也改了。
+  it('与 harness 读同一份文件 ⇒ 同样的正文（跨仓格式锚点）', () => {
+    const loaded = loadPromptFile(
+      file(
+        '---\n' +
+          'name: report\n' +
+          'version: 2\n' +
+          'description: 报告助手\n' +
+          'tools: [search, edit]\n' +
+          'maxIterations: 5\n' +
+          '---\n' +
+          '\n' +
+          '你是报告助手。\n' +
+          '\n' +
+          '## 步骤\n' +
+          '先想后写。\n',
+      ),
+    );
+    assert.equal(loaded.text, '你是报告助手。\n\n## 步骤\n先想后写。');
+    assert.equal(loaded.declaredName, 'report');
+  });
 });
 
 describe('随仓库附带的提示词', () => {

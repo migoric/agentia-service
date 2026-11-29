@@ -16,6 +16,7 @@
 import type { MessageParam } from '@migor/agentia';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Principal } from '../auth/principal.js';
+import { quotaFromConfig, quotaOptions } from '../tenant/resolve.js';
 import type { ServiceContext } from './context.js';
 import { dispatchTimeoutMs } from './context.js';
 
@@ -86,17 +87,29 @@ function resolveAgent(ctx: ServiceContext, model: string | undefined): string {
 
 export function registerOpenAIRoutes(app: FastifyInstance, ctx: ServiceContext): void {
   /** 很多客户端启动时会先拉模型列表，没有它就直接报「无可用模型」 */
-  app.get('/v1/models', async () => ({
-    object: 'list',
-    data: ctx.registry.list().map((e) => ({
-      id: e.id,
-      object: 'model',
-      created: 0,
-      owned_by: e.card.name,
-    })),
-  }));
+  app.get('/v1/models', async (req) => {
+    const principal = req.principal as Principal | undefined;
+    // 与 A2A 的 `agentIds` 授权同一口径：列表只报这把凭据能访问的 agent。
+    // 不过滤时，一个只能碰 billing 的 key 也能枚举出所有 agent 的名字与描述。
+    const visible = ctx.registry
+      .list()
+      .filter((e) => principal?.agentIds === undefined || principal.agentIds.includes(e.id));
+    return {
+      object: 'list',
+      data: visible.map((e) => ({
+        id: e.id,
+        object: 'model',
+        created: 0,
+        owned_by: e.card.name,
+      })),
+    };
+  });
 
   app.post('/v1/chat/completions', async (req: FastifyRequest, reply: FastifyReply) => {
+    // 与 A2A 同一条停机语义：draining 时回 503（可重试），客户端据此退避到别的副本
+    if (ctx.isDraining()) {
+      return reply.status(503).send({ error: { message: '服务正在停机，请稍后重试' } });
+    }
     const body = (req.body ?? {}) as ChatBody;
     const principal = req.principal as Principal | undefined;
     if (!principal) return reply.status(401).send({ error: { message: '缺少身份' } });
@@ -117,12 +130,18 @@ export function registerOpenAIRoutes(app: FastifyInstance, ctx: ServiceContext):
       via: principal.via,
       protocol: 'openai',
     };
+    // 租户预算：OpenAI 端点也是业务主入口，不能只有引擎原生路由受配额约束
+    const quota = quotaOptions(quotaFromConfig(ctx.config, principal.tenant));
 
     let outcome: Awaited<ReturnType<typeof entry.app.run>>;
     try {
-      outcome = await entry.app.run(messages, { labels });
+      // `trackRun`：这条是同步 `app.run`，不经过 runner —— 不登记的话停机会掐断它
+      outcome = await ctx.trackRun(() => entry.app.run(messages, { labels, ...quota }));
     } catch (err) {
-      req.log.error({ err, agentId }, 'openai 兼容端点执行失败');
+      req.log.error(
+        { err, agentId, tenant: principal.tenant, subject: principal.subject },
+        'openai 兼容端点执行失败',
+      );
       return reply.status(500).send({ error: { message: '执行失败', type: 'server_error' } });
     }
 

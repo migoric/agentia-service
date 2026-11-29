@@ -18,6 +18,7 @@ import type { TaskControlAction } from '@migor/agentia';
 import { HttpException } from '@migor/agentia';
 import type { Principal } from '../auth/principal.js';
 import { principalCanAccess } from '../auth/principal.js';
+import type { ServiceConfig } from '../config.js';
 
 export interface TenantQuota {
   maxCostUsd?: number;
@@ -61,12 +62,28 @@ function stricter(a: number | undefined, b: number | undefined): number | undefi
  *
  * 取**更严者**是刻意的（与 `stricter` 同一口径）：配额是多处配的，任何一处配小了
  * 都该生效 —— 否则「评测库的配额」会被一条更宽松的全局配置悄悄盖掉。
+ *
+ * **这是配额解析的唯一入口。** 四个业务入口（引擎原生 `/run` `/tasks`、A2A 直连、
+ * 意图层派发、OpenAI 兼容）都必须走它：分别实现就会长出「这条路径忘了传预算」，
+ * 而症状是「配置写着有顶、账单上没有顶」，没有任何报错。`tests/tenant-quota.test.ts`
+ * 的端到端用例钉住的就是这条纪律。
  */
-function quotaFor(ctx: TenantContext, tenant: string): TenantQuota | undefined {
-  const explicit = ctx.tenantQuotas?.[tenant];
-  const prefix = ctx.evalTenantPrefix ?? 'eval-';
+export interface QuotaSources {
+  /** 全局缺省（`TenantContext.quota`；service 当前不配） */
+  quota?: TenantQuota;
+  /** 按租户名覆盖（`limits.tenantQuotas`） */
+  tenantQuotas?: Readonly<Record<string, TenantQuota>>;
+  /** 评测租户前缀（缺省 `eval-`） */
+  evalTenantPrefix?: string;
+  /** 评测租户的默认预算（缺省 `EVAL_QUOTA`） */
+  evalQuota?: TenantQuota;
+}
+
+export function resolveQuota(src: QuotaSources, tenant: string): TenantQuota | undefined {
+  const explicit = src.tenantQuotas?.[tenant];
+  const prefix = src.evalTenantPrefix ?? 'eval-';
   const isEval = tenant.startsWith(prefix);
-  const fallback = isEval ? (ctx.evalQuota ?? EVAL_QUOTA) : ctx.quota;
+  const fallback = isEval ? (src.evalQuota ?? EVAL_QUOTA) : src.quota;
   if (explicit === undefined) return fallback;
   if (fallback === undefined) return explicit;
   return {
@@ -76,6 +93,33 @@ function quotaFor(ctx: TenantContext, tenant: string): TenantQuota | undefined {
     ...(stricter(explicit.maxTotalTokens, fallback.maxTotalTokens) !== undefined
       ? { maxTotalTokens: stricter(explicit.maxTotalTokens, fallback.maxTotalTokens) }
       : {}),
+  };
+}
+
+/** 从服务配置解析某个租户的配额（A2A / OpenAI / dispatch 用的就是这个）。 */
+export function quotaFromConfig(config: ServiceConfig, tenant: string): TenantQuota | undefined {
+  return resolveQuota(
+    {
+      ...(config.limits?.tenantQuotas !== undefined
+        ? { tenantQuotas: config.limits.tenantQuotas }
+        : {}),
+      ...(config.limits?.evalTenantPrefix !== undefined
+        ? { evalTenantPrefix: config.limits.evalTenantPrefix }
+        : {}),
+    },
+    tenant,
+  );
+}
+
+/** 把配额展开成 run options 的预算键（不传 = 不设上限，与引擎口径一致） */
+export function quotaOptions(quota: TenantQuota | undefined): {
+  maxCostUsd?: number;
+  maxTotalTokens?: number;
+} {
+  if (quota === undefined) return {};
+  return {
+    ...(quota.maxCostUsd !== undefined ? { maxCostUsd: quota.maxCostUsd } : {}),
+    ...(quota.maxTotalTokens !== undefined ? { maxTotalTokens: quota.maxTotalTokens } : {}),
   };
 }
 
@@ -89,7 +133,7 @@ export function makeResolveRunOptions(ctx: TenantContext) {
     if (!principalCanAccess(principal, ctx.defaultAgentId)) {
       throw new HttpException(403, { error: `该凭据无权访问 agent "${ctx.defaultAgentId}"` });
     }
-    const quota = quotaFor(ctx, principal.tenant);
+    const quota = resolveQuota(ctx, principal.tenant);
     return {
       blackboard: { principal },
       labels: {
@@ -98,8 +142,7 @@ export function makeResolveRunOptions(ctx: TenantContext) {
         promptVersion: ctx.defaultPromptVersion,
         via: principal.via,
       },
-      ...(quota?.maxCostUsd !== undefined ? { maxCostUsd: quota.maxCostUsd } : {}),
-      ...(quota?.maxTotalTokens !== undefined ? { maxTotalTokens: quota.maxTotalTokens } : {}),
+      ...quotaOptions(quota),
     };
   };
 }

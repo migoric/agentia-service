@@ -31,6 +31,30 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: ServiceContext): 
     };
   });
 
+  /**
+   * 运维读数：**每个** agent 的在飞 / 挂起，以及不经过 runner 的同步 run 数。
+   *
+   * 为什么需要它：`GET /healthz` 只报**默认 agent** 的读数（引擎 handler 绑死一个 app），
+   * 而 HITL 是这服务的主打场景 ——「谁在等我批」在管理面里看不到，只能翻库。
+   *
+   * 注意口径：这些数字都是**本进程**的（`inFlight` / `suspendedSummary` 的定义如此），
+   * 多副本时聚合要靠监控端，不假装是全局。
+   */
+  app.get('/admin/health', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
+    return {
+      draining: ctx.isDraining(),
+      /** 不经过 runner 的同步 run（OpenAI 端点 / 意图层 router） */
+      syncInFlight: ctx.syncInFlight,
+      agents: ctx.registry.list().map((e) => ({
+        id: e.id,
+        default: e.id === ctx.registry.defaultId,
+        inFlight: e.runner.inFlight,
+        suspended: e.runner.suspendedSummary,
+      })),
+    };
+  });
+
   app.post('/admin/reload', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
     if (ctx.isDraining()) {

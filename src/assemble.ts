@@ -10,7 +10,7 @@
 
 import { randomBytes } from 'node:crypto';
 import type { HttpHandler, TraceSink } from '@migor/agentia';
-import { createHttpHandler, jsonlTraceSink, metricsSink } from '@migor/agentia';
+import { createHttpHandler, createOtlpExporter, jsonlTraceSink, metricsSink } from '@migor/agentia';
 import type { FastifyInstance } from 'fastify';
 import type { AgentEntry } from './agents/registry.js';
 import { Registry } from './agents/registry.js';
@@ -26,6 +26,7 @@ import { registerA2ARoutes } from './server/routes-a2a.js';
 import { registerAdminRoutes } from './server/routes-admin.js';
 import { registerDiscoveryRoutes } from './server/routes-discovery.js';
 import { registerOpenAIRoutes } from './server/routes-openai.js';
+import type { Stores } from './store/index.js';
 import { createStores } from './store/index.js';
 import { makeApprovalActor, makeAuthorizeTask, makeResolveRunOptions } from './tenant/resolve.js';
 
@@ -35,6 +36,14 @@ export interface AssembleOptions {
   mock?: boolean;
   /** 额外 trace sink（测试用内存 sink） */
   sinks?: TraceSink[];
+  /**
+   * 注入现成的 stores（缺省按配置新建）。
+   *
+   * 存在的理由是**可测性**：`resumePending` / 保留期巡检这类「在某个存储状态上才会
+   * 发生」的行为，必须能先往 store 里放一条记录再装配 —— 否则只能起 PG 才能测，
+   * 而 CI 没有 PG。生产调用方不传。
+   */
+  stores?: Stores;
 }
 
 export interface Assembled {
@@ -58,13 +67,56 @@ export interface Assembled {
   close(): Promise<void>;
 }
 
+/**
+ * 运维旋钮：读非负整数 env。
+ *
+ * 坏值**响亮失败**而不是回退到缺省：`AGENTIA_RESUME_SCAN_MS=30s` 被静默读成 30 秒或
+ * 直接忽略，都违反「配置说了就该按说的做」—— 这一个旋钮还决定「重启后任务能不能续跑」。
+ */
+function envInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`${name} 必须是非负整数（毫秒），收到 ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+/**
+ * 内部凭据：显式配置优先，否则每进程随机。
+ *
+ * 随机值只够「单副本 + dispatch 回打自己」用。多副本时 dispatch 会经 LB 落到**别的**
+ * 副本上，而每个副本的随机 token 不同 ⇒ 必然 401。跨副本部署必须设同一个
+ * `AGENTIA_INTERNAL_TOKEN`（见 deploy/README.md「多副本」一节）。
+ */
+function resolveInternalToken(): string {
+  const configured = process.env.AGENTIA_INTERNAL_TOKEN?.trim();
+  if (configured === undefined || configured === '') return randomBytes(32).toString('hex');
+  if (configured.length < 16) {
+    throw new Error(
+      'AGENTIA_INTERNAL_TOKEN 至少 16 个字符 —— 它能绕过用户凭据（以内部身份调用 A2A），太短等于没有',
+    );
+  }
+  return configured;
+}
+
 export async function assembleService(opts: AssembleOptions): Promise<Assembled> {
   const { config } = opts;
-  const stores = await createStores(config);
+  // 先校验内部凭据，再建任何资源：它的坏值（太短）必须在启动期失败，
+  // 而且不能在「已起了 PG 连接池 / 假模型端点」之后才炸（那会留下没人关的句柄）。
+  const internalToken = resolveInternalToken();
+  const stores = opts.stores ?? (await createStores(config));
 
   const sinks: TraceSink[] = [...(opts.sinks ?? [])];
   const tracePath = process.env.TRACE_PATH;
   if (tracePath && tracePath.length > 0) sinks.push(jsonlTraceSink({ path: tracePath }));
+  // OTLP：引擎有导出器，但 service 一直没有接线（生产只能落 JSONL 再人工搬）。
+  // 端点走标准 env，缺省不开；导出失败由引擎的 flushSinks 吞掉，不击穿业务。
+  const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+  if (otlpEndpoint !== undefined && otlpEndpoint !== '') {
+    sinks.push(createOtlpExporter({ endpoint: otlpEndpoint }));
+  }
 
   // 假模型必须在建 registry 之前：client 是在 createApp / new AsyncRunner 时
   // 读 env 建出来的，晚了就只有一部分走了假端点（于是「一半通一半不通」）
@@ -112,7 +164,6 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
     ...(sinks.length > 0 ? { sinks } : {}),
   });
 
-  const internalToken = randomBytes(32).toString('hex');
   const authenticate = createAuthenticator(config.auth, { internalToken });
   const queue = new ContextQueue();
   let draining = false;
@@ -128,6 +179,25 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
     }
   };
 
+  /**
+   * 服务级**同步 run** 账本（OpenAI 兼容端点、意图层 router）。
+   *
+   * 这两条路径直接 `app.run()`，不经过 `AsyncRunner` —— `runner.drain()` 不知道它们存在，
+   * 停机时会被进程退出直接掐断，而日志只会写「引擎已排空」。这里记一笔，`drain()` 等它们。
+   * 只存「已定型」的 promise（吞掉结果），避免把业务异常变成 unhandled rejection。
+   */
+  const syncRuns = new Set<Promise<unknown>>();
+  const trackRun = <T>(fn: () => Promise<T>): Promise<T> => {
+    const running = Promise.resolve().then(fn);
+    const marker = running.then(
+      () => undefined,
+      () => undefined,
+    );
+    syncRuns.add(marker);
+    void marker.finally(() => syncRuns.delete(marker));
+    return running;
+  };
+
   const ctx: ServiceContext = {
     config,
     registry,
@@ -137,6 +207,10 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
     queue,
     readiness,
     isDraining: () => draining,
+    trackRun,
+    get syncInFlight() {
+      return syncRuns.size;
+    },
     reload: () => {
       const before = registry.list();
       const summary = registry.reload();
@@ -152,7 +226,7 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
   };
 
   // 引擎 handler 只绑 default agent（`serve` 一个 handler 只能一个 app）。
-  // 其它 agent 由 A2A 直连路由各自调 `app.run` —— 见 routes-a2a.ts。
+  // 其它 agent 由 A2A 直连路由各自走 `runner.submit` —— 见 routes-a2a.ts。
   /**
    * 造一个绑当前默认 agent 的引擎 handler。重载后要重造 —— 它把 app 与 runner 绑死了。
    *
@@ -203,6 +277,83 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
     quiet: process.env.NODE_ENV === 'test',
   });
 
+  /**
+   * 周期定时器登记处：`close()` 统一清掉（否则测试进程会被 unref 之前的 interval 拖住，
+   * 生产里则是停机后还在扫库）。全部 unref —— 它们不该成为进程存活的理由。
+   */
+  const timers: NodeJS.Timeout[] = [];
+  const every = (ms: number, fn: () => void): void => {
+    const t = setInterval(fn, ms);
+    t.unref();
+    timers.push(t);
+  };
+
+  /**
+   * 重启收敛：对**每个** agent 的 runner 调一次 `resumePending()`。
+   *
+   * 为什么必须有（2026-11-29 审计 P0）：引擎的 `resumePending` 只做「认领他能捡的
+   * 孤儿记录 + 催到期唤醒 + 审批超时」，而它**不会自己跑**——没有人调，崩溃/滚动发布后
+   * 落在 PG 里的 `queued/running` 任务就永远停在那个状态；审批超时也只在有人 `poll`
+   * 时才判定。service 此前全仓没有一处调用它，`store.dsn=memory` 之外那条「重启续跑」
+   * 的承诺实际不成立（`deploy/README.md` 写着它能接管）。
+   *
+   * 跨 agent 各扫各的：`resumePending` 是 runner 级动作（它按 `ownerId` 判他我），
+   * 同一个 runner 扫全部任务，但每个 agent 的 runner 只认领自己写下的记录。
+   */
+  const resumeScanMs = envInt('AGENTIA_RESUME_SCAN_MS', 30_000);
+  let scanning = false;
+  const scanPending = async (): Promise<number> => {
+    if (scanning || draining) return 0;
+    scanning = true;
+    let resumed = 0;
+    try {
+      for (const entry of registry.list()) {
+        try {
+          resumed += await entry.runner.resumePending();
+        } catch (err) {
+          // 单个 runner 扫不动不该拖垮其它 agent：记录并继续（下一拍还会再试）
+          app.log.warn({ err, agent: entry.id }, '恢复扫描失败');
+        }
+      }
+    } finally {
+      scanning = false;
+    }
+    if (resumed > 0) app.log.info({ resumed }, '已认领未完成任务');
+    return resumed;
+  };
+  // 启动时先扫一次（这一步是「重启即续跑」的全部实现；周期扫描负责定时器醒来）
+  await scanPending();
+  if (resumeScanMs > 0) every(resumeScanMs, () => void scanPending());
+
+  /**
+   * 保留期巡检：`intent_session` / `task_context` / 会话历史都是只增不减的表。
+   *
+   * 引擎与宿主都只提供了 `prune()` 实现，没人调用 —— 跑几个月后意图绑定与历史会话
+   * 会把库撑大，而没有任何报错。缺省**关闭**（不擅自删数据），设
+   * `AGENTIA_RETENTION_DAYS` 才启用；删除粒度是「最后更新早于 N 天」。
+   */
+  const retentionDays = envInt('AGENTIA_RETENTION_DAYS', 0);
+  const retentionSweepMs = envInt('AGENTIA_RETENTION_SWEEP_MS', 6 * 60 * 60_000);
+  if (retentionDays > 0 && retentionSweepMs > 0) {
+    const olderThanMs = retentionDays * 24 * 60 * 60_000;
+    every(retentionSweepMs, () => {
+      if (draining) return;
+      void (async () => {
+        try {
+          const [intent, sessions] = await Promise.all([
+            stores.pruneIntent(olderThanMs),
+            stores.pruneSessions(olderThanMs),
+          ]);
+          if (intent > 0 || sessions > 0) {
+            app.log.info({ intent, sessions, days: retentionDays }, '保留期巡检已清理');
+          }
+        } catch (err) {
+          app.log.warn({ err }, '保留期巡检失败');
+        }
+      })();
+    });
+  }
+
   // ① 鉴权钩子。引擎路径跳过 —— 那条路由自己有一套，且它要先于读 body
   //    （`createHttpHandler` 鉴权在拿 body 之前，这里再拦一次会把 body 读完才拒）
   app.addHook('onRequest', async (req) => {
@@ -239,18 +390,42 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
     drain: async ({ timeoutMs }) => {
       const deadline = Date.now() + timeoutMs;
       const current = await engineHandler.drain({ timeoutMs });
+      // 非默认 agent 的 runner：`engineHandler.drain()` 只排它自己绑的那一个。
+      // 漏掉它们的症状是「停机日志写着 drained:true，但 billing 的在飞任务没了」。
+      for (const entry of registry.list()) {
+        if (entry.id === registry.defaultId) continue;
+        const left = deadline - Date.now();
+        if (left <= 0) return false;
+        if (!(await entry.runner.drain({ timeoutMs: left }))) return false;
+      }
       for (const entry of retired) {
         const left = deadline - Date.now();
         if (left <= 0) return false;
         if (!(await entry.runner.drain({ timeoutMs: left }))) return false;
       }
       retired.length = 0;
+      // 同步 run（OpenAI 端点 / 意图层 router）：不经过 runner，只能靠服务级账本等
+      if (syncRuns.size > 0) {
+        const left = deadline - Date.now();
+        if (left <= 0) return false;
+        let timeout: NodeJS.Timeout | undefined;
+        const settled = await Promise.race([
+          Promise.allSettled([...syncRuns]).then(() => true),
+          new Promise<boolean>((resolve) => {
+            timeout = setTimeout(() => resolve(false), left);
+          }),
+        ]);
+        if (timeout !== undefined) clearTimeout(timeout);
+        if (!settled) return false;
+      }
       return current;
     },
     markDraining: () => {
       draining = true;
     },
     close: async () => {
+      for (const t of timers) clearInterval(t);
+      timers.length = 0;
       metrics.stop();
       await app.close().catch(() => undefined);
       await stores.close().catch(() => undefined);

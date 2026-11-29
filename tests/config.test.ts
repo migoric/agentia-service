@@ -159,3 +159,17 @@ test('limits.tenantQuotas：按租户配额可配，坏值与陌生键都拒载'
   const empty = parseConfig({ ...minimal, limits: { tenantQuotas: { acme: {} } } });
   assert.equal(empty.limits?.tenantQuotas, undefined);
 });
+
+test('limits.maxQueued 必须配有限的 concurrency（否则引擎里静默失效）', () => {
+  // 配了 maxQueued 但不配 concurrency ⇒ 排队深度恒 0 ⇒ 闸永不触发。
+  // 引擎已改为构造期抛错，这里在配置层提前给出带位置的错误。
+  assert.throws(
+    () => parseConfig({ ...minimal, limits: { maxQueued: 16 } }),
+    /maxQueued 需要同时配有限的 limits.concurrency/,
+  );
+  // 配对了就能过；0 = 不限，也不需要 concurrency
+  const ok = parseConfig({ ...minimal, limits: { concurrency: 8, maxQueued: 16 } });
+  assert.equal(ok.limits?.maxQueued, 16);
+  const unlimited = parseConfig({ ...minimal, limits: { maxQueued: 0 } });
+  assert.equal(unlimited.limits?.maxQueued, 0);
+});

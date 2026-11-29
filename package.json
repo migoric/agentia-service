@@ -28,7 +28,7 @@
     "check": "npm run typecheck && npm run lint && npm test && npm run build"
   },
   "dependencies": {
-    "@migor/agentia": "^0.10.16",
+    "@migor/agentia": "^0.10.17",
     "@migor/agentia-pg": "^0.10.16",
     "fastify": "^5.6.1",
     "pg": "^8.16.3"

@@ -327,6 +327,15 @@ export function parseConfig(raw: unknown): ServiceConfig {
     }
     limits[key] = v;
   }
+  // `maxQueued` 只在**有限** `concurrency` 下才有意义（引擎里排队深度 = 等待数 − 空槽，
+  // 而缺省 concurrency=Infinity 时空槽恒为无穷 ⇒ 闸永不触发）。引擎已改为构造期抛错；
+  // 这里提前给出带配置位置的错误，免得运维只看到一个 runner 构造栈。
+  if ((limits.maxQueued ?? 0) > 0 && limits.concurrency === undefined) {
+    throw new ConfigError(
+      'limits.maxQueued 需要同时配有限的 limits.concurrency（例如 8）—— ' +
+        '缺省 concurrency 不限，排队深度恒为 0，maxQueued 会静默失效',
+    );
+  }
   const quotasRaw = limitsRaw.tenantQuotas;
   if (quotasRaw !== undefined) {
     if (typeof quotasRaw !== 'object' || quotasRaw === null || Array.isArray(quotasRaw)) {
