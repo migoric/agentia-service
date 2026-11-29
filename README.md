@@ -2,13 +2,40 @@
 
 多 agent 业务宿主：租户、鉴权、A2A、OpenAI 兼容、意图路由，跑在 `@migor/agentia` 之上。
 
+[![ci](https://github.com/migoric/agentia-service/actions/workflows/ci.yml/badge.svg)](https://github.com/migoric/agentia-service/actions/workflows/ci.yml)
+![node](https://img.shields.io/badge/node-%E2%89%A522-3c873a)
+![version](https://img.shields.io/badge/version-0.2.0-blue)
+![status](https://img.shields.io/badge/status-0.x%20%C2%B7%20API%20may%20change-orange)
+
+## 目录
+
+- [这是什么](#这是什么) · [要求](#要求) · [3 分钟跑起来](#3-分钟跑起来)
+- [端点](#端点) · [装一个 agent](#装一个-agent) · [配置](#配置) · [鉴权三档](#鉴权三档)
+- [目录结构](#目录结构) · [部署](#部署) · [版本与发版](#版本与发版)
+- [开发](#开发) · [故障排查](#故障排查) · [相关文档](#相关文档) · [许可](#许可)
+
+## 这是什么
+
 一句话定位（与另两个仓的边界）：
 
 | 仓 | 是什么 | 成本归谁 |
 |---|---|---|
-| `agentia` | 引擎：run / 工具 / 审批 / 会话 / trace | 零运行时依赖，语义稳定 |
+| [`agentia`](https://github.com/migoric/agentia) | 引擎：run / 工具 / 审批 / 会话 / trace | 零运行时依赖，语义稳定 |
 | **`agentia-service`** | **业务宿主：装 agent、接协议、管租户、上生产** | **平台成本（DB、进程、协议兼容）记在这里** |
-| `agentia-harness` | 判据层：采样、评测、RSI | 可复现、可审计、可回滚 |
+| [`agentia-harness`](https://github.com/migoric/agentia-harness) | 判据层：采样、评测、RSI | 可复现、可审计、可回滚 |
+
+刻意**不做**的三件事：不做编排图（那是调用方的业务逻辑）、不做向量库、不做前端。
+`service.json` 是装配清单不是 DSL —— 出现 `when` / `steps` / `onError` 这类键会在加载期
+直接报错（ADR D8：**逻辑是代码，装配是数据**）。
+
+## 要求
+
+| 项 | 要求 | 说明 |
+|---|---|---|
+| Node | **≥ 22** | 用了内建 `node:test`、`fetch`、`AbortSignal.timeout` |
+| 存储 | 内存 / PostgreSQL | `store.dsn` 选 `"memory"` 可零依赖起；PG 走 `@migor/agentia-pg` |
+| 模型 | Anthropic 兼容端点 | `AGENTIA_MOCK=1` 可全程假端点，不花 token |
+| 镜像 | 无（可选） | `deploy/Dockerfile` 两阶段构建，非 root 运行 |
 
 ## 3 分钟跑起来
 
@@ -33,6 +60,9 @@ curl -s localhost:8080/a2a -H 'content-type: application/json' -d '{
             "messageId":"m-1","contextId":"c-1"}}
 }' | jq '{state: .result.status.state, pending: .result.metadata.pendingApprovals}'
 ```
+
+`GET /healthz` 与 `GET /readyz` 的差别是刻意的：前者答「进程活着」，后者答「**能接单**」
+（store 可用且非 draining）。容器健康检查用 `healthz`，负载均衡摘流用 `readyz`。
 
 ## 端点
 
@@ -75,7 +105,8 @@ export const AGENTS: Record<string, AgentDefinition> = {
 ```
 
 然后在 `service.json` 的 `agents` 数组里选中它（`enabled: false` 可以留在 manifest
-里但不对外暴露，做灰度用）。
+里但不对外暴露，做灰度用）。`description` 是意图层的唯一判据，写清楚「什么时候该派给我」，
+不要写「销售助手」这种等于没说的句子。
 
 三个容易踩的坑（都是实测踩过的）：
 
@@ -86,8 +117,7 @@ export const AGENTS: Record<string, AgentDefinition> = {
 
 ## 配置
 
-`service.json` 是**装配清单**，不是编排 DSL。出现 `when` / `if` / `steps` / `onError` /
-`retry` / `fallback` 这类键会在加载期直接报错（ADR D8：逻辑是代码，装配是数据）。
+`service.json` 是**装配清单**，不是编排 DSL。
 
 ```jsonc
 {
@@ -104,7 +134,8 @@ export const AGENTS: Record<string, AgentDefinition> = {
 ```
 
 `"${env:NAME}"` 在 `store.dsn`、`server.publicUrl`、`auth.apiKeys[].key/tenant`、`promptsDir`
-里可用；引用的变量不存在时**加载期报错**，不会静默变成空串。
+里可用；引用的变量不存在时**加载期报错**，不会静默变成空串。这条被 CI 的 docker job
+钉着：内置 `service.docker.json` 引用的 env 缺了，镜像启动即非零退出。
 
 ### 改提示词不用重建镜像
 
@@ -140,6 +171,28 @@ curl -X POST http://127.0.0.1:8080/admin/reload \
 **鉴权发生在读 body 之前**（`tests/auth.test.ts` 用「声明 100MB 但不发 body」的裸 socket
 钉住这条）：否则一条便宜连接就能把内存与带宽耗光。
 
+## 目录结构
+
+```
+src/
+  main.ts          进程入口：读配置、装依赖、起监听、装优雅停机
+  assemble.ts      配置 → 运行时对象（唯一装配点）
+  config.ts        加载与校验 service.json，`${env:}` 解析也在这里
+  agents/          agent manifest 与各 agent 的 build()
+  intent/          意图层：router 提示词、派发工具、消歧与澄清
+  protocols/       a2a/ 与 openai/ 两套协议适配
+  server/          Fastify 宿主：app.ts、各路由、引擎挂载、请求上下文
+  auth/            none / apikey / jwt 三种鉴权
+  tenant/          租户解析与隔离
+  store/           任务存储适配（memory / pg）
+  observability/   指标、日志、健康读数
+  mock/            假 Anthropic 端点（`AGENTIA_MOCK=1`）
+prompts/           report.md / billing.md / router.md（可热更）
+deploy/            Dockerfile、compose、容器内 service.json
+docs/              a2a.md（协议细节）、decisions.md（ADR + 验证记录）
+tests/             24 个文件 / 123 个用例，全部真端口 + 真 HTTP
+```
+
 ## 部署
 
 ```bash
@@ -148,15 +201,76 @@ POSTGRES_PASSWORD=... AGENTIA_API_KEY=... ANTHROPIC_API_KEY=... \
   docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-细节（两阶段构建、停机窗口、探针语义、没有构建机时怎么发）见
+细节（两阶段构建、停机窗口、探针语义、没有构建机时怎么发 tar 上 NAS）见
 **[deploy/README.md](deploy/README.md)**。
+
+## 版本与发版
+
+私有包，**不发 npm**。一次发版 = 版本号 + `CHANGELOG` + annotated tag + GitHub Release。
+
+```bash
+npm run bump minor        # 0.2.0 → 0.3.0，同时把 CHANGELOG 的 [Unreleased] 落成版本节
+# 补 CHANGELOG 正文
+npm run check             # typecheck + lint + 123 个用例 + build（CI 同口径）
+git commit -am 'chore(release): 0.3.0'
+git tag -a v0.3.0 -F /tmp/tag-msg.txt    # 用 -F 文件，避免反引号被 shell 吃掉
+git push origin main v0.3.0
+gh release create v0.3.0 --notes-file /tmp/rel-0.3.0.md
+```
+
+三条约定：
+
+- **`0.x` 语义**：minor 可以带破坏性变更，但必须在 CHANGELOG 里单列 `### 破坏性变更`。
+  升 minor 不需要开 deprecation 周期；1.0 之后才按标准 semver。
+- **tag 必须 annotated**：`git tag -a`，消息写「这一版的判断」而不只是版本号 ——
+  `git show v0.2.0` 应该是能读懂的一段话。
+- **tag 推上去不等于发版完成**：GitHub 的 Releases 页是空的，别人从 `/releases` 看不到
+  任何版本。必须补 `gh release create`，从 CHANGELOG 取正文。
+
+`npm run bump` 会先做一致性检查：版本节顺序、重复版本号、`package.json` 与
+CHANGELOG 最新节是否对得上。这三条错位的共同点是**发出去才发现**，而 tag 打出去之后
+撤回要 force push。
 
 ## 开发
 
 ```bash
-npm run check     # typecheck + lint + test + build（CI 口径）
+npm run dev       # tsx watch，改文件即重启
+npm run check     # typecheck + lint + test + build（CI 口径，提交前跑这个）
 npm test          # 123 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
+npm run lint:fix  # biome 自动修
 ```
 
-测试为什么这么写（为什么不用 `app.inject()`、为什么要起假 Anthropic 端点）见
-`docs/decisions.md` 末节。
+测试为什么这么写（为什么不用 `app.inject()`、为什么每次起真端口、为什么要起假 Anthropic
+端点）见 `docs/decisions.md` 末节。`src/` 里没有一行测试专用分支 —— 想让测试过的就是
+线上跑的那条路径。
+
+## 故障排查
+
+| 症状 | 原因 | 处理 |
+|---|---|---|
+| 启动即退出，报 `缺少环境变量` | `service.json` 里的 `${env:NAME}` 未设置 | 这是刻意的加载期失败，补 env 而不是改成默认值 |
+| 容器 healthy 但所有请求 500 | 同上，但被编排器掩盖（`/healthz` 不查配置） | 看 `/readyz` 与启动日志首行 |
+| `/readyz` 一直 503 | store 连不上，或进程在 draining | 查 `DATABASE_URL`；draining 只在收到 SIGTERM 后出现 |
+| 改了 `prompts/*.md` 不生效 | 没调 `/admin/reload` | 刻意不 watch 文件，见上文 |
+| `/admin/*` 返回 403 | key 不是 `admin` 角色 | `auth.apiKeys[]` 里给该 key 加 `role: "admin"` |
+| 意图层总派给同一个 agent | 各 agent 的 `description` 太笼统 | 意图层只读这句话，写成「什么问题该找我」 |
+| A2A 返回 `tasks/get` 永远 working | 用了 `blocking: false` 但没轮询终态 | 客户端必须轮询到 `completed`/`failed`，服务不主动推 |
+
+## 相关文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/a2a.md](docs/a2a.md) | A2A 协议：版本协商、状态机、错误码、多轮与审批 |
+| [docs/decisions.md](docs/decisions.md) | ADR（D1–D8）与 NAS 部署验证记录 |
+| [deploy/README.md](deploy/README.md) | 镜像构建、停机窗口、无构建机时的发布路径 |
+| [CHANGELOG.md](CHANGELOG.md) | 每个版本改了什么、为什么 |
+
+## 贡献
+
+个人项目，但 issue 与 PR 都开着。提交前请跑 `npm run check`；改动协议或配置形状时
+请同时更新 `docs/decisions.md` —— 那份文档的用途是让后来的人知道**当时为什么这么选**，
+而不是列出所有选项。
+
+## 许可
+
+[MIT](LICENSE) © 2026 migor

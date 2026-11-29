@@ -1,0 +1,64 @@
+# 变更日志
+
+本文件记录这个服务的每个已发布版本。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，但 **`0.x` 期间 minor 允许带破坏性变更**
+（必须单列在 `### 破坏性变更` 下），1.0 之后才切换到标准 semver 约束。
+
+私有包，不发 npm；「已发布」= 有 annotated tag 且有对应的 GitHub Release。
+
+## [Unreleased]
+
+## [0.2.0] - 2026-11-29
+
+首个带 tag 的版本。在此之前没有 tag，`0.1.0` 是事后补记的起点。
+
+### 新增
+
+- **意图层提示词外置成资产**：`prompts/router.md`（YAML frontmatter + 正文），
+  与 agentia-harness 的 agent 资产同格式，同一份文件两侧都能读。此前 router 的系统提示词
+  硬编码在代码里，导致「router 自己答错」这类失败无法被 RSI 闭环修 —— 那不是技能的问题，
+  改技能改不好它。
+- `/admin/prompts` 报每个 agent 的提示词来源文件与 digest（需 admin 角色）。
+- `/admin/reload` 重读提示词文件并整体换表，返回谁改了、谁没变（需 admin 角色）。
+  刻意不 watch 文件：编辑器写文件不是原子的，watch 会把「半写完的文件」当成一版提示词。
+- A2A 的 `metadata` 报 `toolCalls`，远程归因才能落到具体技能而不是只到 agent。
+- `/admin/health` 报每个 agent 的在飞 / 挂起读数（`/healthz` 只看默认 agent）。
+- `tests/scoreboard.test.ts`：README 里写的用例数由测试现场复算守着，改了用例不改数字会红。
+
+### 修复
+
+- **治理挂在业务不经过的路径上（P0+P1）**：审计发现限流、配额、租户隔离接在 `/run`
+  这类引擎原生入口上，而业务实际走的是 `/a2a` 与 `/agents/<id>/a2a` —— 等于没接。
+  现在治理在两条入口上都生效，并有测试分别钉住。
+- 流式响应从「按 chunk 转发」改成事件驱动，避免上游慢时客户端拿到半截就断。
+- `contextId` 的归属明确为服务侧生成（客户端传的只作提示），修掉多轮串话。
+
+### 破坏性变更
+
+无。`0.1.0` 从未被部署到生产，不存在需要迁移的调用方。
+
+### 已知问题
+
+- 依赖停在 `@migor/agentia ^0.10.17`：`@migor/agentia-pg@0.11.1` 的 peer 范围仍是
+  `@migor/agentia@^0.10.12`，装 0.11.x 会 ERESOLVE。等上游修 peer 后随 agentia 0.11.2 升。
+
+## 0.1.0 - 2026-11-28
+
+> 这一版**没有 tag**（当时还没有发版流程），此节为 0.2.0 发版时事后补记。
+> 版本号的依据是那段时间 `package.json` 里的 `version` 字段。
+
+起点：首个可部署版本。
+
+### 新增
+
+- Fastify 宿主 + A2A 0.3.0（`message/send`、`tasks/get`、`tasks/cancel`、SSE 流）。
+- 意图层 `dispatch`：服务自己决定派给哪个 agent，支持消歧与多轮澄清（`maxClarifyTurns`）。
+- 三档鉴权：`none` / `apikey`（常数时间比较）/ `jwt`（RS256/ES256，alg 白名单 + 声明全查）。
+  鉴权发生在读 body 之前。
+- OpenAI 兼容层：`/v1/chat/completions`、`/v1/models`。
+- 租户隔离、评测配额、Prometheus 指标接线。
+- `deploy/`：两阶段构建的 Dockerfile、compose（PG + service）、容器内 service.json。
+- `AGENTIA_MOCK=1` 假 Anthropic 端点，零 key 跑通整条链路。
+
+[Unreleased]: https://github.com/migoric/agentia-service/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/migoric/agentia-service/releases/tag/v0.2.0
