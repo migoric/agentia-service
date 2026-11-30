@@ -40,11 +40,11 @@
 ## 3 分钟跑起来
 
 ```bash
-# 方式一：直接用（包内置示例提示词，零 key 也能跑通整条链路）
-AGENTIA_MOCK=1 npx @migor/agentia-service --config service.example.json
+# 本仓不发布 npm 包（private），从源码跑：克隆后构建
+git clone git@github.com:migoric/agentia-service.git && cd agentia-service
+npm ci && npm run build
 
-# 方式二：克隆仓库开发
-npm install
+# 内置示例提示词，零 key 也能跑通整条链路
 AGENTIA_MOCK=1 npm start -- --config service.example.json
 ```
 
@@ -91,7 +91,7 @@ curl -s localhost:8080/a2a -H 'content-type: application/json' -d '{
 
 | 入口 | 用途 | 副作用 |
 |---|---|---|
-| `bin` → `dist/main.js`（`npx @migor/agentia-service`） | 起进程 | 读配置、监听端口、收信号 |
+| `bin` → `dist/main.js`（`npm start` 或 `node dist/main.js`） | 起进程 | 读配置、监听端口、收信号 |
 | `exports` → `dist/index.js`（`import { assembleService }`） | 嵌进自己的进程 / 测试 | **无**：不监听、不读 env |
 
 `main` 若指向进程入口，`import` 就会在调用方进程里顺手起一个服务器 —— 端口被占、
