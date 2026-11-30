@@ -19,6 +19,20 @@
 - 换成语义相同的新位置：`logController: new LogController({ disableRequestLogging: true })`
 - 日志行为逐字不变：`req.log.error` 照常写，请求进出仍不记
 
+### 变更
+
+**引擎 `0.10.17` → `0.11.2`（`@migor/agentia-pg` 一并到 0.11.2）。**
+
+这是跨机 RSI 的前置条件，不是顺手升级：`struggleSignals(trace)` 与
+`costByCapability(trace)` 是 0.11.0 才有的两个派生读数，harness 侧的归因要读它们 ——
+服务留在 0.10.17 时，那两列永远是空的，而「空」会被读成「这条 run 没有挣扎」。
+
+- 0.11.x 唯一的破坏性变更（`maxQueued > 0` 需要有限的 `concurrency`）本仓早已在
+  `config.ts` 里提前拦住并给出带配置位置的错误，不构成迁移工作
+- `@migor/agentia-pg` 的 peer 在 0.11.2 才从 caret 改成 `>=0.10.12`；两个包一起升，
+  否则 peer 与主包互斥（这正是本服务此前只能钉在 0.10.17 的原因）
+- 147 个用例全绿；没有 API 适配改动
+
 ## [0.3.1] - 2026-11-30
 
 ### 修复
