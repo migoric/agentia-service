@@ -93,7 +93,13 @@ export interface ToolInvocationReading {
  */
 export function toolInvocationsOf(rec: TaskRecord): ToolInvocationReading[] | undefined {
   const trace = rec.result?.trace;
-  if (trace === undefined) return undefined;
+  if (trace === undefined) {
+    // 没有 trace 也可能**有答案**：挂起的任务里 `suspendedMessages` 已经写明它请求了
+    // 哪几次调用。这里返回 `undefined` 会把「它在等人批退款」报成「不知道」，
+    // 而断言会进一步读成「没调」
+    const pending = pendingInvocations(rec);
+    return pending.length > 0 ? pending : undefined;
+  }
   const timed: { tool: string; input: string; at: number }[] = [];
   for (const span of trace.spans) {
     for (const e of span.events) {
@@ -111,7 +117,52 @@ export function toolInvocationsOf(rec: TaskRecord): ToolInvocationReading[] | un
   }
   // 按事件时间排序后**剥掉 at**：远端时钟与客户端不同源，把它报出去只会诱导别人
   // 拿它跟本地时间比较。顺序是唯一有用的信息
-  return timed.sort((a, b) => a.at - b.at).map(({ tool, input }) => ({ tool, input }));
+  //
+  // 待批调用接在末尾：它们发生在这一回合的最后（引擎拦在执行之前），而已经执行过的
+  // 事件一定在更早的回合。挂起时前者为空、后者非空，两边不会重复计同一次调用
+  const executed = timed.sort((a, b) => a.at - b.at).map(({ tool, input }) => ({ tool, input }));
+  return [...executed, ...pendingInvocations(rec)].slice(0, MAX_INVOCATIONS);
+}
+
+/**
+ * 挂起时**待批准**的那几次调用（模型已发起、引擎还没执行）。
+ *
+ * 为什么单列一组：`tool.input` 事件只在**执行**时落，而审批闸是「回合级全有或全无」
+ * —— 有待批调用时整回合一个工具都不跑（见引擎 `engine/turn.ts` 的 `executeTurnTools`），
+ * 于是 trace 上一条 `tool.input` 都没有。后果是「模型明明发了退款单在等人批」被报成
+ * 「一次都没调」，而 HITL 用例里最该断言的恰恰是「它打算退哪张、退多少」。
+ *
+ * 数据源是 `result.suspendedMessages`：引擎给 HITL 留的完整历史，末尾那条 assistant
+ * 消息带着未决的 tool_use 与**入参**。用 `pendingApprovals` 收窄 id —— 同一回合里
+ * 没标审批的工具也在这条消息里，它们没执行，也不该算「待批」。
+ *
+ * 口径与上面 `toolInvocationsOf` 的关系：那边是「执行过」，这边是「请求过」，
+ * 合起来才是「模型动了哪些手」。挂起时前者必空、后者非空，两者不会重复计同一次调用。
+ */
+function pendingInvocations(rec: TaskRecord): ToolInvocationReading[] {
+  const pending = rec.pendingApprovals;
+  const messages = rec.result?.suspendedMessages;
+  if (pending === undefined || pending.length === 0 || messages === undefined) return [];
+  const ids = new Set(pending);
+  const out: ToolInvocationReading[] = [];
+  for (const m of messages) {
+    if (m.role !== 'assistant') continue;
+    const content = (m as { content?: unknown }).content;
+    if (!Array.isArray(content)) continue;
+    for (const raw of content) {
+      const block = raw as { type?: unknown; id?: unknown; name?: unknown; input?: unknown };
+      if (block.type !== 'tool_use' || typeof block.id !== 'string') continue;
+      if (!ids.has(block.id) || typeof block.name !== 'string') continue;
+      out.push({ tool: block.name, input: inputText(block.input).slice(0, MAX_INPUT_CHARS) });
+      if (out.length >= MAX_INVOCATIONS) return out;
+    }
+  }
+  return out;
+}
+
+/** 待批调用的次数 —— 给 `toolCallCount` 用（口径：「模型发起过几次」，含等待审批的） */
+export function pendingInvocationCount(rec: TaskRecord): number {
+  return pendingInvocations(rec).length;
 }
 
 function inputText(raw: unknown): string {

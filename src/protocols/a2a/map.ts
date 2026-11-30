@@ -20,7 +20,7 @@
  */
 
 import { runSummary, type TaskRecord } from '@migor/agentia';
-import { toolCallsOf, toolInvocationsOf } from './tool-calls.js';
+import { pendingInvocationCount, toolCallsOf, toolInvocationsOf } from './tool-calls.js';
 
 export type A2ATaskState =
   | 'submitted'
@@ -212,7 +212,10 @@ export function taskReadings(rec: TaskRecord): {
 function toolCallCountOf(rec: TaskRecord): number | undefined {
   const trace = rec.result?.trace;
   if (trace === undefined) return undefined;
-  return runSummary(trace).toolCalls;
+  // 只能数到**执行过**的（`tool.output` 事件）。挂起时审批闸整回合不执行，于是
+  // 模型发的退款单在这里是 0 —— 与 `toolInvocations` 的「请求过」相加，才是
+  // 「模型动了几次手」。不相加的话，看板会在「它在等人批退款」时印出「0 工具」
+  return runSummary(trace).toolCalls + pendingInvocationCount(rec);
 }
 
 /**

@@ -116,3 +116,76 @@ test('Task metadata 与意图层读数都带同一份明细', () => {
     (md?.toolInvocations as unknown[] | undefined) ?? null,
   );
 });
+
+/**
+ * 挂起（HITL）：模型**发起**了调用但引擎没执行 —— 审批闸是回合级「全有或全无」。
+ *
+ * 这一组的反面教材是实测踩到的：`bill01`（"全额退 INV-1001"）在报告里停在
+ * `suspended`，工具次数却是 0，而模型明明已经把退款单递上去了。原因是 `tool.input`
+ * 事件只在执行时落，拦在最前面就没事件；读者看到 0 会以为「它根本没打算退」。
+ *
+ * 数据只能来自 `result.suspendedMessages`（引擎为 HITL 留的完整历史，末尾 assistant
+ * 消息带着未决 tool_use 的**入参**），而不是 trace。
+ */
+function suspended(
+  uses: ReadonlyArray<{ id: string; name: string; input: unknown }>,
+  pending: readonly string[],
+): TaskRecord {
+  return {
+    taskId: 't',
+    status: 'suspended',
+    spec: {} as never,
+    createdAt: 0,
+    pendingApprovals: [...pending],
+    result: {
+      iterations: 1,
+      stopReason: 'suspended',
+      suspendedMessages: [
+        { role: 'user', content: '全额退 INV-1001' },
+        { role: 'assistant', content: uses.map((u) => ({ type: 'tool_use', ...u })) },
+      ],
+      trace: {
+        traceId: 'tr',
+        rootSpanId: 'root',
+        totalUsage: {},
+        spans: [
+          { spanId: 'turn', kind: 'llm.turn', name: 'm', status: 'ok', attributes: {}, events: [] },
+        ],
+      },
+    } as never,
+  } as TaskRecord;
+}
+
+test('挂起时待批调用进明细（名字 + 入参），否则「它打算退多少」永远问不出来', () => {
+  const r = suspended(
+    [{ id: 'a', name: 'issue_refund', input: { invoiceId: 'INV-1001', amount: 12800 } }],
+    ['a'],
+  );
+  assert.deepEqual(taskReadings(r).toolInvocations, [
+    { tool: 'issue_refund', input: '{"invoiceId":"INV-1001","amount":12800}' },
+  ]);
+});
+
+test('同一回合里没标审批的工具不算「待批」—— 它没执行，报成调用就是编造', () => {
+  const r = suspended(
+    [
+      { id: 'a', name: 'lookup_invoice', input: { invoiceId: 'INV-1001' } },
+      { id: 'b', name: 'issue_refund', input: { invoiceId: 'INV-1001', amount: 12800 } },
+    ],
+    ['b'],
+  );
+  assert.deepEqual(
+    taskReadings(r).toolInvocations?.map((i) => i.tool),
+    ['issue_refund'],
+  );
+});
+
+test('次数口径把待批算进去 —— 否则看板在「等人批退款」时印出「0 工具」', () => {
+  const r = suspended([{ id: 'a', name: 'issue_refund', input: {} }], ['a']);
+  assert.equal(taskReadings(r).toolCallCount, 1);
+});
+
+test('没有待批、没有事件 ⇒ 明细仍是空数组（这是「跑过但一次没调」的真值）', () => {
+  const r = suspended([], []);
+  assert.deepEqual(taskReadings(r).toolInvocations, []);
+});

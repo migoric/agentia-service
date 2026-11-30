@@ -6,6 +6,21 @@
 
 私有包，不发 npm；「已发布」= 有 annotated tag 且有对应的 GitHub Release。
 
+## [0.2.4] - 2026-11-30
+
+### 修复
+
+**挂起的任务报「工具调用 0 次」，而模型明明已经把退款单递上去了。**
+
+审批闸是回合级「全有或全无」（`engine/turn.ts` 的 `executeTurnTools`）：有待批调用时整回合
+一个工具都不执行，于是 trace 上没有任何 `tool.input` 事件。读数只看 trace，就把「它在等人
+批退款」印成「一次都没调」——HITL 用例里最该断言的「退哪张、退多少」因此永远问不出来。
+
+- `toolInvocations` 追加**待批调用**：名字与入参取自 `result.suspendedMessages`（引擎为
+  HITL 留的完整历史），id 用 `pendingApprovals` 收窄（同回合里没标审批的工具没执行，
+  报成调用就是编造）
+- `toolCallCount` 也计入待批（口径是「模型发起过几次」）—— 否则看板在等人批时印出 0 工具
+
 ## [0.2.3] - 2026-11-30
 
 ### 新增
