@@ -4,7 +4,7 @@
 
 [![ci](https://github.com/migoric/agentia-service/actions/workflows/ci.yml/badge.svg)](https://github.com/migoric/agentia-service/actions/workflows/ci.yml)
 ![node](https://img.shields.io/badge/node-%E2%89%A522-3c873a)
-![version](https://img.shields.io/badge/version-0.2.0-blue)
+![version](https://img.shields.io/badge/version-0.2.1-blue)
 ![status](https://img.shields.io/badge/status-0.x%20%C2%B7%20API%20may%20change-orange)
 
 ## 目录
@@ -190,7 +190,7 @@ src/
 prompts/           report.md / billing.md / router.md（可热更）
 deploy/            Dockerfile、compose、容器内 service.json
 docs/              a2a.md（协议细节）、decisions.md（ADR + 验证记录）
-tests/             24 个文件 / 123 个用例，全部真端口 + 真 HTTP
+tests/             25 个文件 / 130 个用例，全部真端口 + 真 HTTP
 ```
 
 ## 部署
@@ -211,7 +211,7 @@ POSTGRES_PASSWORD=... AGENTIA_API_KEY=... ANTHROPIC_API_KEY=... \
 ```bash
 npm run bump minor        # 0.2.0 → 0.3.0，同时把 CHANGELOG 的 [Unreleased] 落成版本节
 # 补 CHANGELOG 正文
-npm run check             # typecheck + lint + 123 个用例 + build（CI 同口径）
+npm run check             # typecheck + lint + 130 个用例 + build（CI 同口径）
 git commit -am 'chore(release): 0.3.0'
 git tag -a v0.3.0 -F /tmp/tag-msg.txt    # 用 -F 文件，避免反引号被 shell 吃掉
 git push origin main v0.3.0
@@ -236,7 +236,7 @@ CHANGELOG 最新节是否对得上。这三条错位的共同点是**发出去�
 ```bash
 npm run dev       # tsx watch，改文件即重启
 npm run check     # typecheck + lint + test + build（CI 口径，提交前跑这个）
-npm test          # 123 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
+npm test          # 130 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
 npm run lint:fix  # biome 自动修
 ```
 

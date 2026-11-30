@@ -6,7 +6,26 @@
 
 私有包，不发 npm；「已发布」= 有 annotated tag 且有对应的 GitHub Release。
 
-## [Unreleased]
+## [0.2.1] - 2026-11-30
+
+### 新增
+
+- **A2A metadata 多了 `toolCallCount`：工具调用总次数（含普通 `@Tool`）。**
+
+  已有的 `toolCalls` 数组数的是 capability span，只覆盖技能 / 子 agent / MCP 工具 —— 引擎
+  的 `SpanKind` 只有 `run | capability | llm.turn`，**普通工具不建 span**，只留回合上的
+  `tool.output` 事件。而业务 agent 里查单、算账、发消息这类普通工具才是绝大多数：只报数组，
+  远程评测报告里的「工具调用」在业务场景下恒为 0，人读到的是「一次都没调」。
+
+  两个口径并存，别互相替代：数组回答「该改哪个文件」（归因要名字），次数回答「到底有没有
+  动手」。取自引擎的 `runSummary(trace).toolCalls`（与 harness 本地跑同一个函数）。
+  拿不到 trace 就**不写**这个字段（不知道 ≠ 0 次）。
+
+### 修复
+
+- **`usageOf` 在「有 result、没 trace」时抛异常。** 写的是 `rec.result?.trace.totalUsage`，
+  可选链只作用到 `result` 上；任务没跑完 / trace 没落盘时整个 metadata 装配失败，而这只该
+  让用量读成「不知道」。
 
 ## [0.2.0] - 2026-11-29
 

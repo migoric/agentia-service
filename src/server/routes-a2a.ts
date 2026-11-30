@@ -323,6 +323,9 @@ async function intentSend(
       usage: readings.usage ?? routerUsage,
       usageSource: readings.usage !== undefined ? 'task' : 'router',
       ...(readings.toolCalls !== undefined ? { toolCalls: readings.toolCalls } : {}),
+      // 工具调用总次数（含普通 @Tool）。上面那份数组只覆盖技能 / 子 agent / MCP 工具，
+      // 业务 agent 的查单、算账这类普通工具不会出现在里面
+      ...(readings.toolCallCount !== undefined ? { toolCallCount: readings.toolCallCount } : {}),
       // 调度成本单独留一份（诊断「意图层的额外开销」时不用再翻 trace）
       routerUsage,
     },

@@ -19,7 +19,7 @@
  * 既有动作上，不需要把 A2A 状态写回引擎。
  */
 
-import type { TaskRecord } from '@migor/agentia';
+import { runSummary, type TaskRecord } from '@migor/agentia';
 import { toolCallsOf } from './tool-calls.js';
 
 export type A2ATaskState =
@@ -147,7 +147,10 @@ export function usageOf(rec: TaskRecord):
       costUsd?: number;
     }
   | undefined {
-  const u = rec.usageTotal ?? rec.result?.trace.totalUsage;
+  // `trace` 也要 `?.`：任务没跑完 / trace 没落盘时 `result` 在、`trace` 不在，
+  // 写成 `result?.trace.x` 会在那里抛 —— 而这只该让用量「不知道」，不该让整个
+  // metadata 装配失败（读者的第一反应会是「服务挂了」，实际只是缺一份 trace）
+  const u = rec.usageTotal ?? rec.result?.trace?.totalUsage;
   if (u === undefined) return undefined;
   const total = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheCreationTokens;
   return {
@@ -168,22 +171,45 @@ export function usageOf(rec: TaskRecord):
  * 用量与 `toolCalls` 一个都没带。于是远程评测（`eval --remote` 走意图入口时）的
  * 成本只记调度成本、技能归因恒为空，报告看起来完全正常。
  *
- * 三项都是「拿不到就不写」：`usage` 缺席 = 不知道花了多少（不是 0 元），
- * `toolCalls` 缺席 = 拿不到调用记录（不是「什么都没调」）。
+ * 四项都是「拿不到就不写」：`usage` 缺席 = 不知道花了多少（不是 0 元），
+ * `toolCalls` 缺席 = 拿不到调用记录（不是「什么都没调」），`toolCallCount` 同理。
  */
 export function taskReadings(rec: TaskRecord): {
   usage?: NonNullable<ReturnType<typeof usageOf>>;
   toolCalls?: import('./tool-calls.js').ToolCallCount[];
+  toolCallCount?: number;
   iterations?: number;
 } {
   const usage = usageOf(rec);
   const toolCalls = toolCallsOf(rec);
+  const toolCallCount = toolCallCountOf(rec);
   const iterations = rec.result?.iterations;
   return {
     ...(usage !== undefined ? { usage } : {}),
     ...(toolCalls !== undefined ? { toolCalls } : {}),
+    ...(toolCallCount !== undefined ? { toolCallCount } : {}),
     ...(iterations !== undefined ? { iterations } : {}),
   };
+}
+
+/**
+ * 工具调用**总次数**（含普通 `@Tool`）—— 与 `toolCalls` 数组是两个口径，别混用。
+ *
+ * `toolCallsOf` 数的是 capability span，只覆盖技能 / 子 agent / MCP 工具：引擎的
+ * `SpanKind` 只有 `run | capability | llm.turn`，普通工具与 @Prompt 资产【不建 span】，
+ * 它们只记在回合 span 的 `tool.output` 事件上（口径见引擎 `core/trace.ts` 与
+ * `integrations/report.ts` 的 `runSummary`）。
+ *
+ * 业务 agent 里最常见的恰恰是普通工具（查单、算账、发消息），所以只报数组会让
+ * 「工具调用」这个读数在业务场景下恒为 0 —— 而 0 在人眼里是「一次都没调」，
+ * 那是把「这个口径数不到」读成了「没发生」。
+ *
+ * 三态：`undefined` = 没有 trace（不知道）；`0` = 跑了且确实一次没调。
+ */
+function toolCallCountOf(rec: TaskRecord): number | undefined {
+  const trace = rec.result?.trace;
+  if (trace === undefined) return undefined;
+  return runSummary(trace).toolCalls;
 }
 
 /**
@@ -197,6 +223,7 @@ export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
   const timestamp = new Date(rec.finishedAt ?? rec.startedAt ?? rec.createdAt).toISOString();
   const usage = usageOf(rec);
   const toolCalls = toolCallsOf(rec);
+  const toolCallCount = toolCallCountOf(rec);
 
   const statusMessage =
     state === 'input-required' && opts.suspendedHint
@@ -239,6 +266,14 @@ export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
        * 缺席 = 拿不到（没 trace），不是「什么都没调」—— 空数组才是后者。
        */
       ...(toolCalls !== undefined ? { toolCalls } : {}),
+      /**
+       * 工具调用**总次数**，含普通 `@Tool`（数组那份只覆盖技能 / 子 agent / MCP 工具）。
+       *
+       * 两个口径并存是刻意的：数组回答「该改哪个文件」（归因要名字），次数回答
+       * 「到底有没有动手」（业务工具几乎都是普通 `@Tool`）。只有数组时，远程报告里
+       * 的「工具调用」在普通工具场景下恒为 0 —— 那是把「数不到」当成「没调」。
+       */
+      ...(toolCallCount !== undefined ? { toolCallCount } : {}),
       ...(rec.suspendedReason ? { suspendedReason: rec.suspendedReason } : {}),
       ...(rec.pendingApprovals && rec.pendingApprovals.length > 0
         ? { pendingApprovals: rec.pendingApprovals }
