@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { rpc, type Started, startService, textParams } from './helpers.js';
+import { rpc, startService, textParams } from './helpers.js';
 
 const SLOW_TEXT = '慢一点，帮我看看这张发票';
 
