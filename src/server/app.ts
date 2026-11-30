@@ -11,7 +11,7 @@
 
 import { HttpException } from '@migor/agentia';
 import type { FastifyError, FastifyInstance } from 'fastify';
-import Fastify from 'fastify';
+import Fastify, { LogController } from 'fastify';
 import type { Principal } from '../auth/principal.js';
 
 declare module 'fastify' {
@@ -42,8 +42,11 @@ export function buildFastify(opts: BuildAppOptions): FastifyInstance {
           },
         },
     bodyLimit: opts.bodyLimitBytes,
-    // 我们自己做错误形状，不让 Fastify 默认那套插手
-    disableRequestLogging: true,
+    // 我们自己做错误形状，不让 Fastify 默认那套插手。
+    // Fastify 5.12 起 `disableRequestLogging` 是弃用选项（6.0 移除，运行时打
+    // FSTDEP023），换成语义相同的新位置：一个显式构造的 LogController。
+    // 行为不变 —— 仍然不记 incoming/complete 两条，`req.log.error` 照常写。
+    logController: new LogController({ disableRequestLogging: true }),
     trustProxy: true,
   });
 

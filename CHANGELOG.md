@@ -6,6 +6,19 @@
 
 发 npm（`@migor/agentia-service`）；「已发布」= npm 上有这个版本 + annotated tag + GitHub Release。
 
+## [0.3.2] - 2026-11-30
+
+### 修复
+
+**Fastify 5.12 起 `disableRequestLogging` 是弃用选项，启动时会打 `FSTDEP023`。**
+
+行为本身没变（我们本来就不记请求进出两条），但每次起服务都往日志里写一行弃用警告，
+在 `LOG_LEVEL=info` 的生产环境里等于自造噪音，而 6.0 会直接移除这个选项 —— 到那时
+升级是启动失败，不是警告。
+
+- 换成语义相同的新位置：`logController: new LogController({ disableRequestLogging: true })`
+- 日志行为逐字不变：`req.log.error` 照常写，请求进出仍不记
+
 ## [0.3.1] - 2026-11-30
 
 ### 修复
