@@ -17,7 +17,7 @@
  *   让持有资产清单的调用方（harness）自己去认名字。
  */
 
-import type { TaskRecord } from '@migor/agentia';
+import { type TaskRecord, TOOL_INPUT_EVENT } from '@migor/agentia';
 
 export interface ToolCallCount {
   readonly name: string;
@@ -57,4 +57,69 @@ export function toolCallsOf(rec: TaskRecord): ToolCallCount[] | undefined {
       ...(v.subagent ? { subagent: true } : {}),
     }))
     .sort((a, b) => b.calls - a.calls || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/**
+ * metadata 里工具明细的条数上限。
+ *
+ * 超过这个数说明它在绕圈，而「绕圈」由 `toolCallCount` 与轮次两处先看得出来；
+ * 明细本身已经不是重点，再灌下去只会让 A2A 响应体变大。
+ */
+const MAX_INVOCATIONS = 100;
+
+/** 单条入参的字符上限 —— A2A 是 HTTP，metadata 不该被一个巨型入参撑爆 */
+const MAX_INPUT_CHARS = 2000;
+
+/** 一次工具调用（名字 + 入参），远程断言的唯一来源 */
+export interface ToolInvocationReading {
+  readonly tool: string;
+  readonly input: string;
+}
+
+/**
+ * 从 trace 的 `tool.input` 事件还原**调用明细**（名字 + 入参，按真实顺序）。
+ *
+ * 为什么非要这一份：上面那份 `toolCalls` 是 capability span 口径（只有技能/子agent/
+ * MCP 工具），`toolCallCount` 是次数口径。远程评测要断言「调了哪个工具、参数对不对」，
+ * 两个都给不了 —— 前者数不到业务工具，后者没有名字。
+ *
+ * 而服务端**手里有完整 trace**（跑在它自己的进程里），trace 上每条 `tool.input` 事件
+ * 都带着工具名与入参。不报出去，远程断言就只能看最终文本 —— 于是「答案对但过程脏」
+ * （该查两次查三次、该拒绝却发了退款单）在评测里是满分。这是本仓反复绕过的一个坑：
+ * **读数只报一半，等于让断言退化成看话术**。
+ *
+ * 三态与 `toolCallCount` 一致：`undefined` = 没有 trace（不知道）；`[]` = 跑了但确实
+ * 一次没调（这本身是「该动手却只动嘴」的证据）。
+ */
+export function toolInvocationsOf(rec: TaskRecord): ToolInvocationReading[] | undefined {
+  const trace = rec.result?.trace;
+  if (trace === undefined) return undefined;
+  const timed: { tool: string; input: string; at: number }[] = [];
+  for (const span of trace.spans) {
+    for (const e of span.events) {
+      if (e.name !== TOOL_INPUT_EVENT) continue;
+      const body = e.body as { tool?: unknown; input?: unknown } | null;
+      if (typeof body?.tool !== 'string') continue;
+      timed.push({
+        tool: body.tool,
+        input: inputText(body.input).slice(0, MAX_INPUT_CHARS),
+        at: e.time,
+      });
+      if (timed.length >= MAX_INVOCATIONS) break;
+    }
+    if (timed.length >= MAX_INVOCATIONS) break;
+  }
+  // 按事件时间排序后**剥掉 at**：远端时钟与客户端不同源，把它报出去只会诱导别人
+  // 拿它跟本地时间比较。顺序是唯一有用的信息
+  return timed.sort((a, b) => a.at - b.at).map(({ tool, input }) => ({ tool, input }));
+}
+
+function inputText(raw: unknown): string {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw === 'string') return raw;
+  try {
+    return JSON.stringify(raw);
+  } catch {
+    return String(raw);
+  }
 }

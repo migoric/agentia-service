@@ -326,6 +326,11 @@ async function intentSend(
       // 工具调用总次数（含普通 @Tool）。上面那份数组只覆盖技能 / 子 agent / MCP 工具，
       // 业务 agent 的查单、算账这类普通工具不会出现在里面
       ...(readings.toolCallCount !== undefined ? { toolCallCount: readings.toolCallCount } : {}),
+      // 工具**明细**（名字 + 入参）：远程断言「调的是哪张单、参数对不对」只认这一份，
+      // 上面两项一个没有名字、一个没有参数
+      ...(readings.toolInvocations !== undefined
+        ? { toolInvocations: readings.toolInvocations }
+        : {}),
       // 调度成本单独留一份（诊断「意图层的额外开销」时不用再翻 trace）
       routerUsage,
     },

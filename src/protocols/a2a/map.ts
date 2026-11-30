@@ -20,7 +20,7 @@
  */
 
 import { runSummary, type TaskRecord } from '@migor/agentia';
-import { toolCallsOf } from './tool-calls.js';
+import { toolCallsOf, toolInvocationsOf } from './tool-calls.js';
 
 export type A2ATaskState =
   | 'submitted'
@@ -178,16 +178,19 @@ export function taskReadings(rec: TaskRecord): {
   usage?: NonNullable<ReturnType<typeof usageOf>>;
   toolCalls?: import('./tool-calls.js').ToolCallCount[];
   toolCallCount?: number;
+  toolInvocations?: import('./tool-calls.js').ToolInvocationReading[];
   iterations?: number;
 } {
   const usage = usageOf(rec);
   const toolCalls = toolCallsOf(rec);
   const toolCallCount = toolCallCountOf(rec);
+  const toolInvocations = toolInvocationsOf(rec);
   const iterations = rec.result?.iterations;
   return {
     ...(usage !== undefined ? { usage } : {}),
     ...(toolCalls !== undefined ? { toolCalls } : {}),
     ...(toolCallCount !== undefined ? { toolCallCount } : {}),
+    ...(toolInvocations !== undefined ? { toolInvocations } : {}),
     ...(iterations !== undefined ? { iterations } : {}),
   };
 }
@@ -224,6 +227,7 @@ export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
   const usage = usageOf(rec);
   const toolCalls = toolCallsOf(rec);
   const toolCallCount = toolCallCountOf(rec);
+  const toolInvocations = toolInvocationsOf(rec);
 
   const statusMessage =
     state === 'input-required' && opts.suspendedHint
@@ -274,6 +278,17 @@ export function toA2ATask(rec: TaskRecord, opts: ToTaskOptions): A2ATask {
        * 的「工具调用」在普通工具场景下恒为 0 —— 那是把「数不到」当成「没调」。
        */
       ...(toolCallCount !== undefined ? { toolCallCount } : {}),
+      /**
+       * 工具调用**明细**（名字 + 入参，按真实顺序）。
+       *
+       * 与上面两项互补：`toolCalls` 给能力名（capability span 口径），`toolCallCount`
+       * 给次数（含普通 `@Tool`），这一份才带**入参**。远程断言「它退的是哪张单、
+       * 金额对不对」「该拒绝时是不是真的没发退款单」都要读它 —— 前两项都给不了参数，
+       * 于是「答案正确但过程脏」在远程评测里是满分。
+       *
+       * 缺席 = 没有 trace（不知道）；`[]` = 跑了但确实一次没调（这本身是证据）。
+       */
+      ...(toolInvocations !== undefined ? { toolInvocations } : {}),
       ...(rec.suspendedReason ? { suspendedReason: rec.suspendedReason } : {}),
       ...(rec.pendingApprovals && rec.pendingApprovals.length > 0
         ? { pendingApprovals: rec.pendingApprovals }

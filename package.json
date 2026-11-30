@@ -1,6 +1,6 @@
 {
   "name": "@migor/agentia-service",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "多 agent 业务宿主：租户 / 鉴权 / A2A / OpenAI 兼容 / 意图路由，跑在 @migor/agentia 之上",
