@@ -6,7 +6,25 @@
 
 发 npm（`@migor/agentia-service`）；「已发布」= npm 上有这个版本 + annotated tag + GitHub Release。
 
+## [0.3.1] - 2026-11-30
+
+### 修复
+
+**0.3.0 的 `bin` 装上就不可用：`dist/main.js` 没有 shebang。**
+
+`npm i` 之后 `node_modules/.bin/agentia-service` 是指向 `dist/main.js` 的软链，Unix 靠文件
+首行的 shebang 找解释器；缺了它，shell 会尝试把这坨 JS **当 shell 脚本**执行，报一串
+`syntax error near unexpected token`。本仓一直用 `node dist/main.js` 起服务，所以从没暴露过
+—— 只有「装包、用 bin」这条路才炸。
+
+- `src/main.ts` 首行加 `#!/usr/bin/env node`（tsc 原样带到 `dist/main.js`）
+- `version:check` 的包形态校验增加这一条：首行不是 shebang 直接红
+- 库入口（`import`）在 0.3.0 里是好的，不受影响
+
 ## [0.3.0] - 2026-11-30
+
+> **已知问题（0.3.1 已修）**：`bin` 不可用 —— `dist/main.js` 缺 shebang，
+> `.bin/agentia-service` 的软链会被 shell 当脚本执行。`import` 那条路不受影响。
 
 ### 新增
 

@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * 入口：只做**进程生命周期**（读配置 → 装配 → 监听 → 收信号 → 有序停机）。
  *
@@ -9,6 +10,11 @@
  *
  * ① 与 ③ 之间那个窗口不能省：`/readyz` 变 503 到 LB 真的不再转发之间有几秒，
  * 这期间进来的请求如果被 ③ 掐掉，客户端拿到的是连接重置而不是「稍后重试」。
+ *
+ * 首行 shebang 不是装饰：这个文件是 `package.json` 的 `bin`。Unix 上 npm 把
+ * `.bin/agentia-service` 做成指向它的软链，内核靠 shebang 找到解释器 —— 没有这一行，
+ * shell 会尝试**把 JS 当 shell 脚本**执行，报一串 `syntax error near unexpected token`。
+ * 本地一直 `node dist/main.js` 跑的话永远看不到，只有装包用 bin 才炸（0.3.0 就是这样）。
  */
 
 import { assembleService } from './assemble.js';

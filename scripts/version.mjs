@@ -81,6 +81,13 @@ function checkPackaging() {
   if (!Array.isArray(pkg.files) || !pkg.files.includes('prompts')) {
     fail('package.json 的 files 里没有 `prompts` —— npx 用户拿不到可改的示例提示词');
   }
+  // bin 靠 shebang 活：Unix 上 npm 把 `.bin/agentia-service` 做成指向 dist/main.js 的
+  // 软链，内核拿 shebang 找解释器；没有它，sh 会把这坨 JS 当脚本执行并报一串语法错。
+  // 本仓一直 `node dist/main.js` 跑，这个洞只在「别人装包用 bin」时露出来（0.3.0 栽在这）。
+  const mainSrc = readFileSync(new URL('src/main.ts', root), 'utf8');
+  if (!mainSrc.startsWith('#!/usr/bin/env node')) {
+    fail('src/main.ts 首行必须是 `#!/usr/bin/env node` —— 它是 package.json 的 bin，缺了这行 `.bin` 里的软链会被 shell 当脚本跑');
+  }
 }
 
 function check() {

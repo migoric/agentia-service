@@ -4,7 +4,7 @@
 
 [![ci](https://github.com/migoric/agentia-service/actions/workflows/ci.yml/badge.svg)](https://github.com/migoric/agentia-service/actions/workflows/ci.yml)
 ![node](https://img.shields.io/badge/node-%E2%89%A522-3c873a)
-![version](https://img.shields.io/badge/version-0.3.0-blue)
+![version](https://img.shields.io/badge/version-0.3.1-blue)
 ![status](https://img.shields.io/badge/status-0.x%20%C2%B7%20API%20may%20change-orange)
 
 ## 目录
