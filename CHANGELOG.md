@@ -4,7 +4,24 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，但 **`0.x` 期间 minor 允许带破坏性变更**
 （必须单列在 `### 破坏性变更` 下），1.0 之后才切换到标准 semver 约束。
 
-私有包，不发 npm；「已发布」= 有 annotated tag 且有对应的 GitHub Release。
+发 npm（`@migor/agentia-service`）；「已发布」= npm 上有这个版本 + annotated tag + GitHub Release。
+
+## [0.3.0] - 2026-11-30
+
+### 新增
+
+**首次作为可安装的包发布。`private: true` 去掉，定位从「本仓自用」变成「别人能装的业务框架」。**
+
+- `exports` / `main` 指向新的 `dist/index.js`（`src/index.ts` 只导出、不执行）。此前 `main`
+  指向 `dist/main.js` —— 那个文件末尾就 `main().catch(...)`，使用者写一句
+  `import { assembleService }` 就会在自己进程里起一个服务器，端口被占、测试进程不退出都
+  从这里来。进程入口留在 `bin`，公共 API 与它分开
+- `publishConfig.access: "public"`：scoped 包默认 restricted，不写这条发布即失败
+- `files` 补 `prompts`（示例提示词）与 `docs`（A2A 契约与决策记录）：`npx` 起来的人手里
+  要有可改的提示词，否则第一个 agent 只能凭想象写
+- `scripts/version.mjs` 的 `version:check` 增加**包形态校验**：`private` 缺席、
+  `access: public`、入口不指向进程启动文件、`files` 含 `prompts`。这四条本地测试都测不出来
+- README：「作为库使用」一节（含停机顺序）、发版流程补 `npm publish`
 
 ## [0.2.4] - 2026-11-30
 

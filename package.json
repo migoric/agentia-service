@@ -1,24 +1,36 @@
 {
   "name": "@migor/agentia-service",
-  "version": "0.2.4",
-  "private": true,
+  "version": "0.3.0",
   "type": "module",
   "description": "多 agent 业务宿主：租户 / 鉴权 / A2A / OpenAI 兼容 / 意图路由，跑在 @migor/agentia 之上",
   "engines": {
     "node": ">=22"
   },
-  "main": "./dist/main.js",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "agentia-service": "./dist/main.js"
   },
   "files": [
     "dist",
+    "prompts",
+    "docs",
     "deploy",
     "service.example.json",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/main.ts",
@@ -45,6 +57,20 @@
     "typescript": "^5.9.0"
   },
   "license": "MIT",
+  "keywords": [
+    "agent",
+    "agentia",
+    "a2a",
+    "multi-agent",
+    "llm",
+    "hitl",
+    "openai-compatible",
+    "fastify"
+  ],
+  "homepage": "https://github.com/migoric/agentia-service#readme",
+  "bugs": {
+    "url": "https://github.com/migoric/agentia-service/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/migoric/agentia-service.git"

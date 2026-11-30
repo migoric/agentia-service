@@ -2,15 +2,10 @@
 /**
  * 版本一致性检查与升版。
  *
- * 这个仓是 `private`，不发 npm，所以没有「发布后撤不回」的压力 —— 但有一个更麻烦的
- * 版本：**tag 打出去之后要 force push 才能改**。而错位的症状是同一类：
- *
- * - `package.json` 升了、`CHANGELOG` 忘了写 ⇒ 发布页那一节是空的；
- * - `CHANGELOG` 写了 `## [0.3.0]`、包版本没升 ⇒ 打出来的 tag 指向 0.2.0 的代码；
- * - README 徽章还写着旧版本 ⇒ 页面第一眼看到的版本是错的（这处最容易漏，因为它不参与
- *   构建，没有任何东西会因为它红了）。
- *
- * 三处都是「发出去才发现」。所以三处都在这里一次校验，`bump` 也一次改完。
+ * 这个仓发 npm（`@migor/agentia-service`），所以除了「发出去才发现」的版本错位，
+ * 还有一类**包形态**错误：`private` 忘了删、scoped 包没声明 public、入口指向进程
+ * 启动文件 —— 三者都不会让本地测试变红，但会让「别人装不上」或「import 一次就起
+ * 服务器」。所以包形态也在这里钉住。
  *
  * 用法：
  *   node scripts/version.mjs                # 检查（挂在 npm run check 里）
@@ -53,7 +48,44 @@ function badgeVersion() {
   return m ? m[2] : null;
 }
 
+/**
+ * 包形态：破了这几条，发出去的东西不是「能装能用的框架」，但本地测试全绿。
+ *
+ * - `private: true` ⇒ `npm publish` 直接拒绝，使用者 `npm i` 也装不上；
+ * - scoped 包不写 `publishConfig.access: "public"` ⇒ 默认 restricted：发布要么失败，
+ *   要么成功但别人搜不到、装不了（后者最难发现）；
+ * - `main` / `exports` 指向 `dist/main.js` ⇒ 调用方 `import` 一次就在自己进程里起一个
+ *   服务器：端口被占、测试进程不退出、CI 卡在最后一步；
+ * - `files` 少了 `prompts` ⇒ `npx` 起来的人手里没有可改的示例提示词。
+ */
+function checkPackaging() {
+  if (pkg.private === true) {
+    fail('package.json 里 `private: true` —— 这个包要发 npm，删掉它（否则 publish 与 npm i 都失败）');
+  }
+  if (pkg.publishConfig?.access !== 'public') {
+    fail('package.json 缺 `publishConfig.access: "public"` —— scoped 包默认 restricted，发布即失败');
+  }
+  const entry = pkg.exports?.['.'];
+  if (pkg.main !== './dist/index.js' || entry?.import !== './dist/index.js') {
+    fail(
+      `package.json 入口是 main=${pkg.main} / exports['.'].import=${entry?.import}，` +
+        '两处都必须是 ./dist/index.js —— 指向 dist/main.js 会让 `import` 顺手起服务器',
+    );
+  }
+  if (pkg.types !== './dist/index.d.ts' || entry?.types !== './dist/index.d.ts') {
+    fail('package.json 的 `types` 与 `exports["."].types` 都要指向 ./dist/index.d.ts');
+  }
+  if (pkg.bin?.['agentia-service'] !== './dist/main.js') {
+    fail('package.json 的 bin.agentia-service 必须是 ./dist/main.js（进程入口走 bin，不走 main）');
+  }
+  if (!Array.isArray(pkg.files) || !pkg.files.includes('prompts')) {
+    fail('package.json 的 files 里没有 `prompts` —— npx 用户拿不到可改的示例提示词');
+  }
+}
+
 function check() {
+  checkPackaging();
+
   const all = headings();
   const released = all.filter((h) => /^\d+\.\d+\.\d+$/.test(h));
   if (released.length === 0) fail('CHANGELOG.md 里没有任何 `## [x.y.z]` 版本节');
@@ -127,7 +159,7 @@ function bump(level) {
   console.log(`  - package.json`);
   console.log(`  - CHANGELOG.md（[Unreleased] → [${next}] - ${date}）`);
   console.log(`  - README.md（版本徽章）`);
-  console.log('下一步：补 CHANGELOG 正文 → npm run check → commit → tag → gh release create');
+  console.log('下一步：补 CHANGELOG 正文 → npm run check → commit → tag 推送 → npm publish → gh release create');
 }
 
 const i = process.argv.indexOf('--bump');
