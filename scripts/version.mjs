@@ -2,10 +2,10 @@
 /**
  * 版本一致性检查与升版。
  *
- * 这个仓发 npm（`@migor/agentia-service`），所以除了「发出去才发现」的版本错位，
- * 还有一类**包形态**错误：`private` 忘了删、scoped 包没声明 public、入口指向进程
- * 启动文件 —— 三者都不会让本地测试变红，但会让「别人装不上」或「import 一次就起
- * 服务器」。所以包形态也在这里钉住。
+ * 本仓**不发 npm 包**（652da00 的决定：`private: true` 挡住误 publish，也是官网判断
+ * 「能不能 npm 装」的依据）。但版本错位与入口形态这两类错仍然不会在本地测试里变红：
+ * CHANGELOG / 徽章与 package.json 脱节，或 `main`/`exports` 指向进程启动文件
+ * （调用方 `import` 一次就起服务器）。所以这些仍在这里钉住。
  *
  * 用法：
  *   node scripts/version.mjs                # 检查（挂在 npm run check 里）
@@ -49,21 +49,23 @@ function badgeVersion() {
 }
 
 /**
- * 包形态：破了这几条，发出去的东西不是「能装能用的框架」，但本地测试全绿。
+ * 包形态：这几条与「发不发 npm」无关，破了本地测试照样全绿。
  *
- * - `private: true` ⇒ `npm publish` 直接拒绝，使用者 `npm i` 也装不上；
- * - scoped 包不写 `publishConfig.access: "public"` ⇒ 默认 restricted：发布要么失败，
- *   要么成功但别人搜不到、装不了（后者最难发现）；
+ * - `private` 必须是 `true`：本仓不发布，它挡误 publish，也是官网判断「能不能 npm 装」
+ *   的字段（缺了官网会渲染出 `href="undefined"` 的安装链接）；
  * - `main` / `exports` 指向 `dist/main.js` ⇒ 调用方 `import` 一次就在自己进程里起一个
  *   服务器：端口被占、测试进程不退出、CI 卡在最后一步；
- * - `files` 少了 `prompts` ⇒ `npx` 起来的人手里没有可改的示例提示词。
+ * - bin 缺 shebang ⇒ `npm link` 出来的 `.bin` 软链被 shell 当脚本跑（0.3.0 栽在这）。
+ *
+ * 发布面的检查（publishConfig / files）随 private 化一起移除：它们守的是 npm tarball
+ * 的形状，而这个仓没有 tarball 了。
  */
 function checkPackaging() {
-  if (pkg.private === true) {
-    fail('package.json 里 `private: true` —— 这个包要发 npm，删掉它（否则 publish 与 npm i 都失败）');
-  }
-  if (pkg.publishConfig?.access !== 'public') {
-    fail('package.json 缺 `publishConfig.access: "public"` —— scoped 包默认 restricted，发布即失败');
+  if (pkg.private !== true) {
+    fail(
+      'package.json 缺 `private: true` —— 本仓不发 npm 包（652da00 的决定）：' +
+        'private 挡误 publish，也是官网判断「能不能 npm 装」的依据',
+    );
   }
   const entry = pkg.exports?.['.'];
   if (pkg.main !== './dist/index.js' || entry?.import !== './dist/index.js') {
@@ -77,9 +79,6 @@ function checkPackaging() {
   }
   if (pkg.bin?.['agentia-service'] !== './dist/main.js') {
     fail('package.json 的 bin.agentia-service 必须是 ./dist/main.js（进程入口走 bin，不走 main）');
-  }
-  if (!Array.isArray(pkg.files) || !pkg.files.includes('prompts')) {
-    fail('package.json 的 files 里没有 `prompts` —— npx 用户拿不到可改的示例提示词');
   }
   // bin 靠 shebang 活：Unix 上 npm 把 `.bin/agentia-service` 做成指向 dist/main.js 的
   // 软链，内核拿 shebang 找解释器；没有它，sh 会把这坨 JS 当脚本执行并报一串语法错。
