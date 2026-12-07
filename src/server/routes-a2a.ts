@@ -52,7 +52,9 @@ async function findTask(
   ctx: ServiceContext,
   taskId: string,
 ): Promise<{ entry: AgentEntry; rec: TaskRecord } | undefined> {
-  for (const entry of ctx.registry.list()) {
+  // 含变体：影子租户跑出来的任务也在这个 store 里（同一个 TaskStore），只查已发布那份
+  // 会让 `/tasks/<id>` 对影子任务报 404 —— 而「评测能读回自己的结果」正是 RSI 的前提
+  for (const entry of ctx.registry.allEntries()) {
     const rec = await entry.runner.poll(taskId);
     if (rec) return { entry, rec };
   }
@@ -72,8 +74,11 @@ function entryFor(
   explicitAgentId: string | undefined,
   principal: Principal,
 ): AgentEntry {
-  if (!explicitAgentId) return ctx.registry.defaultEntry();
-  const entry = ctx.registry.get(explicitAgentId);
+  // 变体按**租户**选，不按请求头选：租户来自鉴权结果（`principal`），请求头能被伪造，
+  // 而「谁能拿候选版本跑一遍」必须由凭据决定，不能由调用方自己声明
+  const variant = ctx.registry.variantFor(principal.tenant);
+  if (!explicitAgentId) return ctx.registry.defaultEntry(variant);
+  const entry = ctx.registry.get(explicitAgentId, variant);
   if (!entry) {
     throw new RpcError(RpcErrorCode.INVALID_PARAMS, `未知 agent：${explicitAgentId}`);
   }
@@ -112,7 +117,10 @@ async function intentSend(
     throw new RpcError(RpcErrorCode.INVALID_PARAMS, 'message 里没有文本内容');
   }
   const contextId = message.contextId ?? newId('ctx');
-  const candidates = ctx.registry.list();
+  // 意图层也按变体走：候选版本要能在**同一张派单菜单**上被评（否则「改 description
+  // 抢了别人的活」这类失败在影子里看不见 —— 影子跑的是已发布的菜单，就还是老路由）
+  const variant = ctx.registry.variantFor(principal.tenant);
+  const candidates = ctx.registry.list(variant);
 
   const decision = intentEnabled(ctx.config)
     ? await decideRoute(
@@ -123,7 +131,11 @@ async function intentSend(
         },
         { contextId },
       )
-    : { kind: 'direct' as const, entry: ctx.registry.defaultEntry(), reason: 'single' as const };
+    : {
+        kind: 'direct' as const,
+        entry: ctx.registry.defaultEntry(variant),
+        reason: 'single' as const,
+      };
 
   if (decision.kind === 'direct') {
     // 绑定/单候选/未启用意图层：走同一条 A2A 发送路径（不要另写一份提交逻辑）
@@ -228,7 +240,7 @@ async function intentSend(
 
   // 意图层的 system：外置文件优先（随 `/admin/reload` 一起换，见 Registry.intentPrompt）。
   // 每请求重读一次内存里的这份字符串 —— 文件本身只在重载时读盘
-  const intentPrompt = ctx.registry.intentPrompt();
+  const intentPrompt = ctx.registry.intentPrompt(variant);
   const app = createRouterApp({
     deps,
     maxClarifyTurns: maxClarifyTurns(ctx.config),
@@ -279,7 +291,7 @@ async function intentSend(
     dispatched === undefined
       ? {}
       : await (async () => {
-          const entry = ctx.registry.get(dispatched.agentId);
+          const entry = ctx.registry.get(dispatched.agentId, variant);
           if (entry === undefined) return {};
           const rec = await entry.runner.poll(dispatched.taskId);
           return rec === undefined ? {} : taskReadings(rec);

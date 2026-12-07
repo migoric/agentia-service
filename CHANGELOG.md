@@ -6,6 +6,35 @@
 
 发 npm（`@migor/agentia-service`）；「已发布」= npm 上有这个版本 + annotated tag + GitHub Release。
 
+## [Unreleased]
+
+### 新增
+
+**候选提示词变体（影子租户）：两套快照在同一个进程里并存。**
+
+RSI 远程验证一直是「把候选写到线上唯一那份提示词，验证期间对外服务的就是候选」
+（harness 侧 `remote.allowStaging` 签的就是这个字）。多 agent 生产环境不可接受，
+而问题不在「能不能改」，在「只有一个版本槽」。
+
+- `service.json` 新增 `variants.<name>.tenants`（租户名前缀）。命中前缀的请求走该变体，
+  其余请求不变。正文在 `<promptsDir>/variants/<name>/…`，**缺哪份回落到已发布那份**。
+- `PUT /admin/prompts/:agent?variant=<name>` 把候选写进变体槽（目录可不存在）；
+  `GET /admin/prompts` 一次报出已发布与各变体的 digest —— 「线上没变、影子是候选」
+  这条判据必须在**同一次响应**里能看到，分两次读中间可能被重载。
+- 变体的 app/runner 与已发布那份各自独立（提示词在 `build()` 时就烤进 app，共用 entry
+  不可能有两套 system）；重载对**所有**表一次换完，只换一半会留下「验的就是这份组合」
+  这个前提不成立的中间态。
+- 配置校验：前缀重叠、空 `tenants`、空前缀、保留名 `published`、非法名（会进文件路径）
+  一律启动期报错。空前缀特别危险 —— 它会把所有租户悄悄切到候选上。
+
+### 变更
+
+- 重载回收（`retired`）与 `findTask` 都按「已发布 + 各变体」扫描：只扫已发布那份时，
+  影子在飞的任务会在停机时被掐断（日志还写着「已排空」），`/tasks/<id>` 也会对影子
+  任务报 404 —— 而「评测能读回自己的结果」正是 RSI 的前提。
+- trace 的 `promptVersion` 标签在变体请求上就是**候选**的 digest，不需要新增字段：
+  线上与影子在同一个字段里自然分开，harness 事后核对读的就是它。
+
 ## [0.3.2] - 2026-11-30
 
 ### 修复

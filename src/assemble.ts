@@ -212,11 +212,19 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
       return syncRuns.size;
     },
     reload: () => {
-      const before = registry.list();
+      // 含变体：影子表里的 entry 也会被整表换掉（各自有 app/runner），只回收已发布那份
+      // 会让「影子在飞的任务」在停机时被进程退出掐断，而日志写着「已排空」
+      const before = registry.allEntries();
       const summary = registry.reload();
-      const changed = new Set(summary.changed.map((c) => c.agent));
+      // 变了的那一版才回收：key 带变体前缀，否则 `shadow/report` 与 `report` 会撞在一起，
+      // 结果是「影子改了、线上的在飞任务被一起扔进 retired」
+      const changed = new Set(
+        summary.changed.map((c) => (c.variant === undefined ? c.agent : `${c.variant}/${c.agent}`)),
+      );
       for (const entry of before) {
-        if (!changed.has(entry.id)) continue;
+        if (!changed.has(entry.variant === undefined ? entry.id : `${entry.variant}/${entry.id}`)) {
+          continue;
+        }
         if (entry.runner.inFlight > 0) retired.push(entry);
       }
       engineHandler = buildEngineHandler();

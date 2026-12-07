@@ -193,6 +193,28 @@ curl -X POST http://127.0.0.1:8080/admin/reload \
   `/v1/run` 继续用旧话术、而 `/agents/<id>/a2a` 已经是新的 —— 同一个服务两套行为。
 - **要 `admin` 角色**：管理面不能是鉴权后门。`auth.mode: "none"` 的匿名身份自带 admin。
 
+#### 影子变体：两套提示词在同一个进程里并存
+
+RSI（`agentia-harness`）要验一个候选提示词，而线上只有一个实例。让候选覆盖线上那份、
+验完再还原，等于**验证期间对外服务的就是候选**。`variants` 就是为了不这么做：
+
+```json
+{
+  "variants": {
+    "shadow": { "tenants": ["eval-"], "description": "RSI 候选" }
+  }
+}
+```
+
+- 命中 `tenants` 前缀的租户（这里是以 `eval-` 开头的，比如 `eval-rsi`）走 `shadow`
+  那一套快照；**其余租户一个字都不变** —— 线上跑的还是已发布那份。
+- 变体的正文在 `<promptsDir>/variants/shadow/…`，**缺哪份就回落到已发布那份**，
+  所以「这一轮只改一个 agent」不需要复制整个提示词集。
+- 候选从网线进来：`PUT /admin/prompts/report?variant=shadow`；
+  一次 `GET /admin/prompts` 会同时报出两套 digest（判「线上没变、影子是候选」就靠它）。
+- 前缀重叠、空前缀、保留名 `published` 在**启动期**就报配置错 —— 前缀写错会把线上
+  悄悄切到候选上，那是这个功能唯一能捅出的事故。
+
 ## 鉴权三档
 
 | 模式 | 用途 | 说明 |
@@ -223,7 +245,7 @@ src/
 prompts/           report.md / billing.md / router.md（可热更）
 deploy/            Dockerfile、compose、容器内 service.json
 docs/              a2a.md（协议细节）、decisions.md（ADR + 验证记录）
-tests/             28 个文件 / 147 个用例，全部真端口 + 真 HTTP
+tests/             29 个文件 / 155 个用例，全部真端口 + 真 HTTP
 ```
 
 ## 部署
@@ -246,7 +268,7 @@ POSTGRES_PASSWORD=... AGENTIA_API_KEY=... ANTHROPIC_API_KEY=... \
 ```bash
 npm run bump minor        # 0.2.0 → 0.3.0，同时把 CHANGELOG 的 [Unreleased] 落成版本节
 # 补 CHANGELOG 正文
-npm run check             # typecheck + lint + 147 个用例 + build（CI 同口径）
+npm run check             # typecheck + lint + 155 个用例 + build（CI 同口径）
 git commit -am 'chore(release): 0.3.0'
 git tag -a v0.3.0 -F /tmp/tag-msg.txt    # 用 -F 文件，避免反引号被 shell 吃掉
 git push origin main v0.3.0
@@ -275,7 +297,7 @@ CHANGELOG 最新节是否对得上。这三条错位的共同点是**发出去�
 ```bash
 npm run dev       # tsx watch，改文件即重启
 npm run check     # typecheck + lint + test + build（CI 口径，提交前跑这个）
-npm test          # 147 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
+npm test          # 155 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
 npm run lint:fix  # biome 自动修
 ```
 

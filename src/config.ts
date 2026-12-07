@@ -168,6 +168,29 @@ export interface ServiceConfig {
    */
   root?: string;
   intent?: IntentConfig;
+  /**
+   * 候选提示词变体 —— 「影子租户」（RSI 线上化的第一步，见 harness `docs/rsi-online.md`）。
+   *
+   * 每项一个名字 + 一组租户前缀：命中前缀的请求走该变体的**提示词快照**，其余请求
+   * 仍然走已发布的那一份。**两个版本在同一个进程里并存**，于是 RSI 不必把候选写到
+   * 线上唯一那份文件上（那样验证期间对外服务的就是候选）。
+   *
+   * 正文位置：`<promptsDir>/variants/<name>/<相对路径>`；**缺哪份就回落到已发布那份**
+   * —— 于是「这一轮只改一个 agent」是一等公民，不需要复制整个提示词集。
+   *
+   * 不给 = 没有变体（现行为：服务只有一版提示词）。
+   */
+  variants?: Record<string, VariantConfig>;
+}
+
+export interface VariantConfig {
+  /**
+   * 命中这些**前缀**的租户走这个变体（`"eval-"` 命中 `eval-rsi`；写全名即精确匹配）。
+   * 非空，且同一租户不能同时命中两个变体（前缀重叠直接报配置错，不做「谁优先」的猜测）。
+   */
+  tenants: string[];
+  /** 说明这个变体是干什么的 —— 只进 `/admin/prompts`，不参与行为 */
+  description?: string;
 }
 
 export class ConfigError extends Error {
@@ -304,6 +327,7 @@ export function parseConfig(raw: unknown): ServiceConfig {
 
   const auth = parseAuth(o.auth);
   const intent = parseIntent(o.intent, ids);
+  const variants = parseVariants(o.variants);
 
   const limitsRaw = (o.limits ?? {}) as Record<string, unknown>;
   const limits: ServiceConfig['limits'] = {};
@@ -410,6 +434,7 @@ export function parseConfig(raw: unknown): ServiceConfig {
     ...(promptsDir !== undefined ? { promptsDir } : {}),
     agents,
     ...(intent ? { intent } : {}),
+    ...(variants !== undefined ? { variants } : {}),
   };
 }
 
@@ -511,6 +536,90 @@ function parseIntent(raw: unknown, agentIds: Set<string>): IntentConfig | undefi
       throw new ConfigError('intent.prompt 必须是非空字符串（相对 promptsDir 的文件名）');
     }
     out.prompt = i.prompt.trim();
+  }
+  return out;
+}
+
+/** 变体名会进路径（`variants/<name>/…`），所以字符集要窄；`published` 是保留名 */
+const VARIANT_NAME = /^[a-z][a-z0-9_-]{0,31}$/i;
+export const RESERVED_VARIANT = 'published';
+
+/**
+ * `variants`：候选提示词变体（影子租户）。
+ *
+ * 三条校验都是「早报错」而不是「运行时再说」：
+ * - 名字进路径 ⇒ 限制字符集，否则 `../` 这类名字会写到 promptsDir 外面；
+ * - `tenants` 非空且**不许空前缀** —— 空前缀会匹配所有租户，等于「不知不觉把线上
+ *   全切到候选上」，这是这个功能唯一能捅出的事故；
+ * - 两个变体的前缀重叠 ⇒ 直接报错。挑一个赢家（最长的？后写的？）会让「哪个租户
+ *   走哪个版本」变成需要试才知道的规则，而这条规则一旦被误解，事故与收益都归零。
+ */
+function parseVariants(raw: unknown): ServiceConfig['variants'] {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ConfigError('variants 必须是对象（变体名 → { tenants, description? }）');
+  }
+  const src = raw as Record<string, unknown>;
+  const names = Object.keys(src);
+  if (names.length === 0) throw new ConfigError('variants 是空对象 —— 要么删掉它，要么配一个变体');
+
+  const out: NonNullable<ServiceConfig['variants']> = {};
+  for (const name of names) {
+    if (!VARIANT_NAME.test(name)) {
+      throw new ConfigError(
+        `variants 的变体名 "${name}" 不合法（只认字母开头的字母/数字/下划线/连字符，≤ 32 字符）—— ` +
+          '它会进文件路径 `<promptsDir>/variants/<名字>/…`',
+      );
+    }
+    if (name === RESERVED_VARIANT) {
+      throw new ConfigError(
+        `variants 不能用保留名 "${RESERVED_VARIANT}"（那指的是已发布的那一份）`,
+      );
+    }
+    const v = src[name];
+    if (v === null || typeof v !== 'object') {
+      throw new ConfigError(`variants.${name} 必须是对象（{ tenants, description? }）`);
+    }
+    const item = v as Record<string, unknown>;
+    for (const key of Object.keys(item)) {
+      if (key !== 'tenants' && key !== 'description') {
+        throw new ConfigError(`variants.${name} 不认识 "${key}"（可用: tenants, description）`);
+      }
+    }
+    const tenants = item.tenants;
+    if (!Array.isArray(tenants) || tenants.length === 0) {
+      throw new ConfigError(`variants.${name}.tenants 必须是非空数组（租户名前缀）`);
+    }
+    const list = tenants.map((t) => {
+      if (typeof t !== 'string' || t.trim() === '') {
+        throw new ConfigError(`variants.${name}.tenants 里每项都必须是非空字符串`);
+      }
+      return t.trim();
+    });
+    if (item.description !== undefined && typeof item.description !== 'string') {
+      throw new ConfigError(`variants.${name}.description 必须是字符串`);
+    }
+    out[name] = {
+      tenants: list,
+      ...(typeof item.description === 'string' ? { description: item.description } : {}),
+    };
+  }
+
+  // 前缀重叠：a 是 b 的前缀（或反之）⇒ 有租户同时命中两个变体
+  for (const [a, va] of Object.entries(out)) {
+    for (const [b, vb] of Object.entries(out)) {
+      if (a >= b) continue;
+      for (const ta of va.tenants) {
+        for (const tb of vb.tenants) {
+          if (ta.startsWith(tb) || tb.startsWith(ta)) {
+            throw new ConfigError(
+              `variants.${a}.tenants 的 "${ta}" 与 variants.${b}.tenants 的 "${tb}" 重叠 —— ` +
+                '同一个租户不能同时走两个变体；把前缀写得更具体一点',
+            );
+          }
+        }
+      }
+    }
   }
   return out;
 }

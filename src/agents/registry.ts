@@ -13,7 +13,8 @@
  * （`service.json` 的 `agents[]` 就是复数）。这个偏离记在 docs/decisions.md。
  */
 
-import { isAbsolute, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { basename, isAbsolute, resolve } from 'node:path';
 import type { AgentApp, SessionStore, TaskStore, TraceSink } from '@migor/agentia';
 import { AsyncRunner, resolveDefaultModel } from '@migor/agentia';
 import type { AgentDefinition } from '../agents/manifest.js';
@@ -49,6 +50,22 @@ export interface AgentEntry {
    * trace 的 `promptVersion` 标签都用它，重载前后比它就知道有没有真的换掉。
    */
   prompt: AgentPromptInfo;
+  /**
+   * 这条 entry 属于哪个变体（`undefined` = 已发布那一份）。
+   *
+   * 同一个 agent 在两个变体里是**两个 entry**（各自的 app / runner / digest）：
+   * 提示词在 `build()` 时就烤进 app 了，共用一个 entry 就不可能有两套 system。
+   */
+  variant?: string;
+}
+
+/** 一个变体的快照（名字、命中它的租户前缀、以及和已发布那份同构的两张表） */
+interface VariantTable {
+  readonly name: string;
+  readonly tenants: readonly string[];
+  readonly description?: string;
+  byId: Map<string, AgentEntry>;
+  intent: IntentPrompt | undefined;
 }
 
 export interface AgentPromptInfo {
@@ -82,6 +99,8 @@ export interface IntentPrompt {
 export interface ReloadSummary {
   readonly changed: Array<{
     agent: string;
+    /** 变体名；`undefined` = 已发布那一份 */
+    variant?: string;
     /** 重载前的 digest（缺席 = 之前是内联默认） */
     before?: string;
     after?: string;
@@ -108,6 +127,8 @@ export class Registry {
   #byId: Map<string, AgentEntry>;
   /** 意图层提示词（`intent.prompt`）；`undefined` = 用内联默认 */
   #intent: IntentPrompt | undefined;
+  /** 变体表（影子租户）；键是变体名。空 Map = 没配 `variants`（现行为） */
+  #variants: Map<string, VariantTable>;
   readonly #defaultId: string;
 
   readonly #opts: RegistryOptions;
@@ -120,6 +141,7 @@ export class Registry {
     }
     this.#byId = this.#buildEntries(configured);
     this.#intent = this.#loadIntentPrompt();
+    this.#variants = this.#buildVariants(configured);
 
     const declared = configured.find((a) => a.default === true);
     this.#defaultId = declared?.id ?? configured[0]?.id ?? '';
@@ -140,39 +162,42 @@ export class Registry {
    */
   reload(): ReloadSummary {
     const configured = this.#opts.config.agents.filter((a) => a.enabled !== false);
+    // all-or-nothing 的口径要覆盖变体：先全部建好，任何一步抛错就一张表都不换。
+    // 只换一半（已发布换了、影子没换）比整体失败更糟 —— 它与「这一轮验的就是这份组合」
+    // 的前提直接矛盾，而且没有任何报错。
     const next = this.#buildEntries(configured);
+    const nextIntent = this.#loadIntentPrompt();
+    const nextVariants = this.#buildVariants(configured);
+
     const changed: ReloadSummary['changed'] = [];
     const unchanged: string[] = [];
-    for (const [id, entry] of next) {
-      const before = this.#byId.get(id)?.prompt;
-      if (before?.digest === entry.prompt.digest) {
-        unchanged.push(id);
-        continue;
-      }
-      changed.push({
-        agent: id,
-        ...(before?.digest !== undefined ? { before: before.digest } : {}),
-        ...(entry.prompt.digest !== undefined ? { after: entry.prompt.digest } : {}),
-        ...(entry.prompt.source !== undefined ? { source: entry.prompt.source } : {}),
-        ...(entry.prompt.bytes !== undefined ? { bytes: entry.prompt.bytes } : {}),
-      });
-    }
-    // 意图层与业务 agent **同一批换**：只换一半时，router 会把活派给一个刚换了提示词的
-    // agent，而它自己的规则还是旧的 —— 两边都不算错，合起来却是一份没被验证过的组合
-    const nextIntent = this.#loadIntentPrompt();
-    const beforeIntent = this.#intent?.info.digest;
-    const afterIntent = nextIntent?.info.digest;
-    if (beforeIntent !== afterIntent) {
+    collectChanges(this.#byId, next, undefined, changed, unchanged);
+    if (this.#intent?.info.digest !== nextIntent?.info.digest) {
       changed.push({
         agent: INTENT_ID,
-        ...(beforeIntent !== undefined ? { before: beforeIntent } : {}),
-        ...(afterIntent !== undefined ? { after: afterIntent } : {}),
+        ...(this.#intent?.info.digest !== undefined ? { before: this.#intent.info.digest } : {}),
+        ...(nextIntent?.info.digest !== undefined ? { after: nextIntent.info.digest } : {}),
         ...(nextIntent?.info.source !== undefined ? { source: nextIntent.info.source } : {}),
         ...(nextIntent?.info.bytes !== undefined ? { bytes: nextIntent.info.bytes } : {}),
       });
     }
+    for (const [name, table] of nextVariants) {
+      const prev = this.#variants.get(name);
+      collectChanges(prev?.byId, table.byId, name, changed, unchanged);
+      if (prev?.intent?.info.digest !== table.intent?.info.digest) {
+        changed.push({
+          agent: INTENT_ID,
+          variant: name,
+          ...(prev?.intent?.info.digest !== undefined ? { before: prev.intent.info.digest } : {}),
+          ...(table.intent?.info.digest !== undefined ? { after: table.intent.info.digest } : {}),
+          ...(table.intent?.info.source !== undefined ? { source: table.intent.info.source } : {}),
+        });
+      }
+    }
+
     this.#byId = next;
     this.#intent = nextIntent;
+    this.#variants = nextVariants;
     return { changed, unchanged };
   }
 
@@ -181,16 +206,49 @@ export class Registry {
    *
    * 意图层排在最前、用固定 id `intent-router` 报出来：harness 的漂移预检按这个 id
    * 就能验证「远端跑的是不是这一份」，而不需要为它单开一个接口。
+   *
+   * @param variant 变体名；不给 = 已发布那一份
    */
-  prompts(): Array<{ agent: string; prompt: AgentPromptInfo }> {
-    const intent =
-      this.#intent === undefined ? [] : [{ agent: INTENT_ID, prompt: this.#intent.info }];
-    return [...intent, ...this.list().map((e) => ({ agent: e.id, prompt: e.prompt }))];
+  prompts(variant?: string): Array<{ agent: string; prompt: AgentPromptInfo }> {
+    const table = variant === undefined ? undefined : this.#requireVariant(variant);
+    const intent = table === undefined ? this.#intent : table.intent;
+    const list = table === undefined ? [...this.#byId.values()] : [...table.byId.values()];
+    const head = intent === undefined ? [] : [{ agent: INTENT_ID, prompt: intent.info }];
+    return [...head, ...list.map((e) => ({ agent: e.id, prompt: e.prompt }))];
+  }
+
+  /** 配了几个变体（`/admin/prompts` 的出口，给人看「现在有几套并存的版本」） */
+  variantNames(): string[] {
+    return [...this.#variants.keys()];
+  }
+
+  /** 变体的元信息（不含提示词表）：`/admin/prompts` 用它说明「谁走这个变体」 */
+  variantMeta(name: string): { name: string; tenants: string[]; description?: string } {
+    const t = this.#requireVariant(name);
+    return {
+      name: t.name,
+      tenants: [...t.tenants],
+      ...(t.description !== undefined ? { description: t.description } : {}),
+    };
+  }
+
+  /**
+   * 这个租户该走哪个变体；没有命中返回 `undefined`（= 已发布那一份）。
+   *
+   * 前缀匹配的歧义在配置解析期就被拒掉了（`config.ts` 的 `parseVariants`），所以这里
+   * 可以是「第一个命中就返回」——不存在两个都能命中的情况。
+   */
+  variantFor(tenant: string | undefined): string | undefined {
+    if (tenant === undefined) return undefined;
+    for (const t of this.#variants.values()) {
+      if (t.tenants.some((p) => tenant.startsWith(p))) return t.name;
+    }
+    return undefined;
   }
 
   /** 意图层提示词（渲染后）；没配 `intent.prompt` 时 `undefined` ⇒ 用内联默认 */
-  intentPrompt(): IntentPrompt | undefined {
-    return this.#intent;
+  intentPrompt(variant?: string): IntentPrompt | undefined {
+    return variant === undefined ? this.#intent : this.#requireVariant(variant).intent;
   }
 
   /**
@@ -199,10 +257,10 @@ export class Registry {
    * 缺文件 / 空文件在**启动期**就抛（与 agent 提示词同一条纪律）：意图层是每个请求的
    * 入口，它带着一个空 system 服务下去，症状是「派单质量突然变差」而不是任何报错。
    */
-  #loadIntentPrompt(): IntentPrompt | undefined {
+  #loadIntentPrompt(variant?: string): IntentPrompt | undefined {
     const rel = this.#opts.config.intent?.prompt;
     if (rel === undefined) return undefined;
-    const abs = this.#absOf(rel);
+    const abs = this.#absOf(rel, variant);
     const loaded = loadPromptFile(abs);
     const turns = this.#opts.config.intent?.maxClarifyTurns ?? 3;
     return {
@@ -213,16 +271,69 @@ export class Registry {
     };
   }
 
-  /** `promptsDir` 里的相对路径 → 绝对路径（agent 与意图层共用一条规则） */
-  #absOf(rel: string): string {
+  /**
+   * `promptsDir` 里的相对路径 → 绝对路径（agent 与意图层共用一条规则）。
+   *
+   * 带变体时先试 `<promptsDir>/variants/<variant>/<rel>`，**存在就用它，不存在回落到
+   * 已发布那份**。回落是刻意的：变体的语义是「在已发布的基础上换掉某几份」，所以
+   * 影子目录里只需要放这一轮真正要改的文件。反过来说，**变体目录里多放一份**就等于
+   * 把那份冻结在变体里 —— 已发布那份后来改了，变体读的还是它自己那份旧的。这既是
+   * 灵活性也是坑，`/admin/prompts?variant=` 会把每个 agent 的 `source` 报出来，
+   * 就是为了让「它到底读的是哪份」能被看见。
+   *
+   * 绝对路径的 `agents[].prompt` 在变体下只保留文件名（`variants/<v>/<basename>`）：
+   * 仓库外的绝对路径没有可映射的相对结构，硬拼会写出 promptsDir 之外的位置。
+   */
+  #absOf(rel: string, variant?: string): string {
     const base =
       this.#opts.config.promptsDir !== undefined
         ? resolve(this.#opts.config.root ?? '.', this.#opts.config.promptsDir)
         : (this.#opts.config.root ?? '.');
+    if (variant !== undefined) {
+      const inVariant = isAbsolute(rel)
+        ? resolve(base, 'variants', variant, basename(rel))
+        : resolve(base, 'variants', variant, rel);
+      if (existsSync(inVariant)) return inVariant;
+    }
     return isAbsolute(rel) ? rel : resolve(base, rel);
   }
 
-  #buildEntries(configured: AgentSelection[]): Map<string, AgentEntry> {
+  /** 变体的**写**路径（`PUT /admin/prompts/:agent?variant=` 用；不回落，读不到就新建） */
+  variantPath(rel: string, variant: string): string {
+    const base =
+      this.#opts.config.promptsDir !== undefined
+        ? resolve(this.#opts.config.root ?? '.', this.#opts.config.promptsDir)
+        : (this.#opts.config.root ?? '.');
+    return isAbsolute(rel)
+      ? resolve(base, 'variants', variant, basename(rel))
+      : resolve(base, 'variants', variant, rel);
+  }
+
+  #buildVariants(configured: AgentSelection[]): Map<string, VariantTable> {
+    const out = new Map<string, VariantTable>();
+    for (const [name, cfg] of Object.entries(this.#opts.config.variants ?? {})) {
+      out.set(name, {
+        name,
+        tenants: cfg.tenants,
+        ...(cfg.description !== undefined ? { description: cfg.description } : {}),
+        byId: this.#buildEntries(configured, name),
+        intent: this.#loadIntentPrompt(name),
+      });
+    }
+    return out;
+  }
+
+  #requireVariant(name: string): VariantTable {
+    const t = this.#variants.get(name);
+    if (t === undefined) {
+      throw new RegistryError(
+        `未知变体：${name}（已配：${this.variantNames().join(', ') || '（没有）'}）`,
+      );
+    }
+    return t;
+  }
+
+  #buildEntries(configured: AgentSelection[], variant?: string): Map<string, AgentEntry> {
     const byId = new Map<string, AgentEntry>();
     for (const sel of configured) {
       const def = getAgentDefinition(sel.id);
@@ -233,7 +344,7 @@ export class Registry {
         );
       }
       const client = this.#opts.clientFactory?.(sel.id);
-      const loaded = this.#loadPrompt(sel);
+      const loaded = this.#loadPrompt(sel, variant);
       const app = def.build({
         ...(client ? { client } : {}),
         ...(loaded.text !== undefined ? { system: loaded.text } : {}),
@@ -267,6 +378,7 @@ export class Registry {
           model: sel.model ?? def.defaultModel,
         }),
         runner,
+        ...(variant !== undefined ? { variant } : {}),
       });
     }
     return byId;
@@ -278,9 +390,9 @@ export class Registry {
    * 缺文件**在启动期就抛**：拖到第一次请求才炸的话，那个 agent 会在「能收单、跑就错」
    * 的状态下待很久，而错误落在用户请求上。
    */
-  #loadPrompt(sel: AgentSelection): { info: AgentPromptInfo; text?: string } {
+  #loadPrompt(sel: AgentSelection, variant?: string): { info: AgentPromptInfo; text?: string } {
     if (sel.prompt === undefined) return { info: {} };
-    const abs = this.#absOf(sel.prompt);
+    const abs = this.#absOf(sel.prompt, variant);
     const loaded = loadPromptFile(abs);
     return {
       text: loaded.text,
@@ -296,24 +408,37 @@ export class Registry {
     };
   }
 
-  /** 对外暴露的 agent（只含 enabled） */
-  list(): AgentEntry[] {
-    return [...this.#byId.values()];
+  /** 对外暴露的 agent（只含 enabled）；给变体名就返回那一套 */
+  list(variant?: string): AgentEntry[] {
+    if (variant === undefined) return [...this.#byId.values()];
+    return [...this.#requireVariant(variant).byId.values()];
   }
 
-  has(id: string): boolean {
-    return this.#byId.has(id);
+  /** 全部表的 entry（已发布 + 各变体）—— `assemble` 的重载回收与 `findTask` 都要它 */
+  allEntries(): AgentEntry[] {
+    const out = [...this.#byId.values()];
+    for (const t of this.#variants.values()) out.push(...t.byId.values());
+    return out;
   }
 
-  get(id: string): AgentEntry | undefined {
-    return this.#byId.get(id);
+  has(id: string, variant?: string): boolean {
+    return this.get(id, variant) !== undefined;
+  }
+
+  get(id: string, variant?: string): AgentEntry | undefined {
+    if (variant === undefined) return this.#byId.get(id);
+    return this.#variants.get(variant)?.byId.get(id);
   }
 
   /** 取不到就抛 —— 调用方要么已经校验过，要么就该响亮点失败 */
-  require(id: string): AgentEntry {
-    const entry = this.#byId.get(id);
+  require(id: string, variant?: string): AgentEntry {
+    const entry = this.get(id, variant);
     if (!entry) {
-      throw new RegistryError(`未知 agent：${id}（可用：${[...this.#byId.keys()].join(', ')}）`);
+      const table = variant === undefined ? this.#byId : this.#variants.get(variant)?.byId;
+      const keys = table === undefined ? [] : [...table.keys()];
+      throw new RegistryError(
+        `未知 agent：${variant === undefined ? id : `${variant}/${id}`}（可用：${keys.join(', ')}）`,
+      );
     }
     return entry;
   }
@@ -322,7 +447,38 @@ export class Registry {
     return this.#defaultId;
   }
 
-  defaultEntry(): AgentEntry {
-    return this.require(this.#defaultId);
+  defaultEntry(variant?: string): AgentEntry {
+    return this.require(this.#defaultId, variant);
+  }
+}
+
+/**
+ * 两张表逐 id 比 digest，把差异塞进 `changed` / `unchanged`。
+ *
+ * 抽出来是因为「已发布」与「每个变体」要走**同一条**比较规则：分别写一遍的话，
+ * 变体表那边很容易忘掉「内联默认（没 digest）也要算一次变化」这种边界，
+ * 而它的症状是重载回执说「没变」、实际已经换了。
+ */
+function collectChanges(
+  prev: Map<string, AgentEntry> | undefined,
+  next: Map<string, AgentEntry>,
+  variant: string | undefined,
+  changed: ReloadSummary['changed'],
+  unchanged: string[],
+): void {
+  for (const [id, entry] of next) {
+    const before = prev?.get(id)?.prompt;
+    if (before?.digest === entry.prompt.digest) {
+      unchanged.push(variant === undefined ? id : `${variant}/${id}`);
+      continue;
+    }
+    changed.push({
+      agent: id,
+      ...(variant !== undefined ? { variant } : {}),
+      ...(before?.digest !== undefined ? { before: before.digest } : {}),
+      ...(entry.prompt.digest !== undefined ? { after: entry.prompt.digest } : {}),
+      ...(entry.prompt.source !== undefined ? { source: entry.prompt.source } : {}),
+      ...(entry.prompt.bytes !== undefined ? { bytes: entry.prompt.bytes } : {}),
+    });
   }
 }

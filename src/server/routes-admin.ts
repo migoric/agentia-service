@@ -19,7 +19,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { INTENT_ID } from '../agents/registry.js';
@@ -28,6 +28,20 @@ import type { ServiceContext } from './context.js';
 export function registerAdminRoutes(app: FastifyInstance, ctx: ServiceContext): void {
   app.get('/admin/prompts', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
+    const variant = (req.query as { variant?: string } | undefined)?.variant;
+    if (variant !== undefined && variant !== '') {
+      if (!ctx.registry.variantNames().includes(variant)) {
+        return reply.code(404).send({ error: `没有这个变体：${variant}` });
+      }
+      const all = ctx.registry.prompts(variant);
+      return {
+        promptsDir: ctx.config.promptsDir ?? null,
+        root: ctx.config.root ?? null,
+        variant: ctx.registry.variantMeta(variant),
+        intent: all.find((p) => p.agent === INTENT_ID)?.prompt ?? null,
+        agents: all.filter((p) => p.agent !== INTENT_ID),
+      };
+    }
     const all = ctx.registry.prompts();
     return {
       promptsDir: ctx.config.promptsDir ?? null,
@@ -36,6 +50,16 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: ServiceContext): 
       // 有个叫 intent-router 的业务 agent。`null` = 用代码里的内联版本（没有文件可查）
       intent: all.find((p) => p.agent === INTENT_ID)?.prompt ?? null,
       agents: all.filter((p) => p.agent !== INTENT_ID),
+      // 变体的 digest 一起报：RSI 的判据 1/2 就是「线上 digest 不变、影子 digest = 候选」，
+      // 而这两条都靠**一次请求里同时看到两套**才成立（分两次请求读，中间可能被重载）
+      variants: ctx.registry.variantNames().map((name) => {
+        const list = ctx.registry.prompts(name);
+        return {
+          ...ctx.registry.variantMeta(name),
+          intent: list.find((p) => p.agent === INTENT_ID)?.prompt ?? null,
+          agents: list.filter((p) => p.agent !== INTENT_ID),
+        };
+      }),
     };
   });
 
@@ -77,24 +101,50 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: ServiceContext): 
     if (!requireAdmin(req, reply)) return reply;
     if (ctx.isDraining()) return reply.code(503).send({ error: '服务正在停机，不接受写入' });
     const agent = (req.params as { agent?: string }).agent ?? '';
-    const target = ctx.registry.prompts().find((p) => p.agent === agent);
-    const file = target?.prompt.source;
+    const variantRaw = (req.query as { variant?: string } | undefined)?.variant;
+    const variant = variantRaw === undefined || variantRaw === '' ? undefined : variantRaw;
+    if (variant !== undefined && !ctx.registry.variantNames().includes(variant)) {
+      return reply.code(404).send({ error: `没有这个变体：${variant}` });
+    }
+    const target = ctx.registry.prompts(variant).find((p) => p.agent === agent);
+    // 变体的写路径**不回落**：候选要落在 `variants/<名字>/…` 下，写进已发布那份就
+    // 等于「影子改线上」——这正是这个功能存在的理由反过来了。所以这里取配置里的
+    // 相对路径重新拼，而不是用已发布那份的 `source`
+    const selection = ctx.registry.list(variant).find((e) => e.id === agent)?.selection;
+    const file =
+      variant === undefined
+        ? target?.prompt.source
+        : selection?.prompt === undefined
+          ? undefined
+          : ctx.registry.variantPath(selection.prompt, variant);
     if (file === undefined) {
       // 404 而不是 400：这是「服务上没有这个可写文件」，调用方该改的是目标，不是正文
-      return reply.code(404).send({ error: `没有可写的提示词文件：${agent}` });
+      return reply.code(404).send({
+        error:
+          variant === undefined
+            ? `没有可写的提示词文件：${agent}`
+            : `agent "${agent}" 没有外置提示词（agents[].prompt），无法给它建变体文件`,
+      });
     }
     const text = (req.body as { text?: unknown } | null)?.text;
     if (typeof text !== 'string' || text.trim() === '') {
       return reply.code(400).send({ error: '请求体 {"text": "..."} 必填且非空' });
     }
 
-    let prev: string;
+    let prev = '';
+    let existed = false;
     try {
       prev = readFileSync(file, 'utf8');
+      existed = true;
     } catch (err) {
-      return reply.code(409).send({
-        error: `读不到 ${file}：${err instanceof Error ? err.message : String(err)}`,
-      });
+      if (variant === undefined) {
+        return reply.code(409).send({
+          error: `读不到 ${file}：${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      // 变体文件第一次创建是**正常**的（RSI 的候选就是往这里写第一版）：
+      // 目录多半也还不存在，先把它们建出来。已发布那份读不到则是真事故 ⇒ 上面 409。
+      mkdirSync(dirname(file), { recursive: true });
     }
     try {
       writeAtomic(file, text);
@@ -102,7 +152,8 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: ServiceContext): 
     } catch (err) {
       // 还原也要尽力：还原失败时服务跑着的可能是半份候选，必须让调用方知道
       try {
-        writeAtomic(file, prev);
+        if (existed) writeAtomic(file, prev);
+        else rmSync(file, { force: true });
         ctx.reload();
       } catch (again) {
         req.log.error({ err: again, file }, '还原提示词失败');
@@ -113,9 +164,19 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: ServiceContext): 
         applied: false,
       });
     }
-    const after = ctx.registry.prompts().find((p) => p.agent === agent)?.prompt;
-    req.log.info({ agent, file, digest: after?.digest }, '提示词已写入并重载');
-    return { ok: true, agent, file, digest: after?.digest ?? null, bytes: after?.bytes ?? null };
+    const after = ctx.registry.prompts(variant).find((p) => p.agent === agent)?.prompt;
+    req.log.info(
+      { agent, variant: variant ?? '(published)', file, digest: after?.digest },
+      '提示词已写入并重载',
+    );
+    return {
+      ok: true,
+      agent,
+      variant: variant ?? null,
+      file,
+      digest: after?.digest ?? null,
+      bytes: after?.bytes ?? null,
+    };
   });
 
   app.post('/admin/reload', async (req, reply) => {
