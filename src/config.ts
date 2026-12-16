@@ -186,9 +186,15 @@ export interface ServiceConfig {
 export interface VariantConfig {
   /**
    * 命中这些**前缀**的租户走这个变体（`"eval-"` 命中 `eval-rsi`；写全名即精确匹配）。
-   * 非空，且同一租户不能同时命中两个变体（前缀重叠直接报配置错，不做「谁优先」的猜测）。
+   * 同一租户不能同时命中两个变体（前缀重叠直接报配置错，不做「谁优先」的猜测）。
    */
-  tenants: string[];
+  tenants?: string[];
+  /**
+   * 金丝雀比例（1–100 的整数）：没命中任何前缀的租户里，按租户名稳定分桶，
+   * `percent`% 走这个变体。同一租户的桶是确定的（会话不会在版本间抖动）；
+   * 所有变体的 percent 之和不能超过 100。
+   */
+  percent?: number;
   /** 说明这个变体是干什么的 —— 只进 `/admin/prompts`，不参与行为 */
   description?: string;
 }
@@ -557,7 +563,7 @@ export const RESERVED_VARIANT = 'published';
 function parseVariants(raw: unknown): ServiceConfig['variants'] {
   if (raw === undefined) return undefined;
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new ConfigError('variants 必须是对象（变体名 → { tenants, description? }）');
+    throw new ConfigError('variants 必须是对象（变体名 → { tenants?, percent?, description? }）');
   }
   const src = raw as Record<string, unknown>;
   const names = Object.keys(src);
@@ -578,29 +584,50 @@ function parseVariants(raw: unknown): ServiceConfig['variants'] {
     }
     const v = src[name];
     if (v === null || typeof v !== 'object') {
-      throw new ConfigError(`variants.${name} 必须是对象（{ tenants, description? }）`);
+      throw new ConfigError(`variants.${name} 必须是对象（{ tenants?, percent?, description? }）`);
     }
     const item = v as Record<string, unknown>;
     for (const key of Object.keys(item)) {
-      if (key !== 'tenants' && key !== 'description') {
-        throw new ConfigError(`variants.${name} 不认识 "${key}"（可用: tenants, description）`);
+      if (key !== 'tenants' && key !== 'percent' && key !== 'description') {
+        throw new ConfigError(
+          `variants.${name} 不认识 "${key}"（可用: tenants, percent, description）`,
+        );
       }
     }
-    const tenants = item.tenants;
-    if (!Array.isArray(tenants) || tenants.length === 0) {
-      throw new ConfigError(`variants.${name}.tenants 必须是非空数组（租户名前缀）`);
-    }
-    const list = tenants.map((t) => {
-      if (typeof t !== 'string' || t.trim() === '') {
-        throw new ConfigError(`variants.${name}.tenants 里每项都必须是非空字符串`);
+    let list: string[] | undefined;
+    if (item.tenants !== undefined) {
+      const tenants = item.tenants;
+      if (!Array.isArray(tenants) || tenants.length === 0) {
+        throw new ConfigError(`variants.${name}.tenants 必须是非空数组（租户名前缀）`);
       }
-      return t.trim();
-    });
+      list = tenants.map((t) => {
+        if (typeof t !== 'string' || t.trim() === '') {
+          throw new ConfigError(`variants.${name}.tenants 里每项都必须是非空字符串`);
+        }
+        return t.trim();
+      });
+    }
+    let percent: number | undefined;
+    if (item.percent !== undefined) {
+      const p = item.percent;
+      if (typeof p !== 'number' || !Number.isInteger(p) || p < 1 || p > 100) {
+        throw new ConfigError(
+          `variants.${name}.percent 必须是 1–100 的整数（金丝雀流量百分比，收到 ${JSON.stringify(p)}）`,
+        );
+      }
+      percent = p;
+    }
+    if (list === undefined && percent === undefined) {
+      throw new ConfigError(
+        `variants.${name} 需要 tenants（租户前缀）或 percent（金丝雀比例）至少一个`,
+      );
+    }
     if (item.description !== undefined && typeof item.description !== 'string') {
       throw new ConfigError(`variants.${name}.description 必须是字符串`);
     }
     out[name] = {
-      tenants: list,
+      ...(list !== undefined ? { tenants: list } : {}),
+      ...(percent !== undefined ? { percent } : {}),
       ...(typeof item.description === 'string' ? { description: item.description } : {}),
     };
   }
@@ -609,8 +636,8 @@ function parseVariants(raw: unknown): ServiceConfig['variants'] {
   for (const [a, va] of Object.entries(out)) {
     for (const [b, vb] of Object.entries(out)) {
       if (a >= b) continue;
-      for (const ta of va.tenants) {
-        for (const tb of vb.tenants) {
+      for (const ta of va.tenants ?? []) {
+        for (const tb of vb.tenants ?? []) {
           if (ta.startsWith(tb) || tb.startsWith(ta)) {
             throw new ConfigError(
               `variants.${a}.tenants 的 "${ta}" 与 variants.${b}.tenants 的 "${tb}" 重叠 —— ` +
@@ -620,6 +647,14 @@ function parseVariants(raw: unknown): ServiceConfig['variants'] {
         }
       }
     }
+  }
+  // 金丝雀比例之和不能超过 100：超过意味着「谁赢」取决于遍历顺序，那不可解释
+  const totalPercent = Object.values(out).reduce((n, v) => n + (v.percent ?? 0), 0);
+  if (totalPercent > 100) {
+    throw new ConfigError(
+      `variants 的 percent 之和是 ${totalPercent}（上限 100）—— 比例对不上总流量，` +
+        '把它们的和压到 100 以内（剩下的流量留给已发布那份）',
+    );
   }
   return out;
 }

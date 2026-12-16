@@ -63,6 +63,8 @@ export interface AgentEntry {
 interface VariantTable {
   readonly name: string;
   readonly tenants: readonly string[];
+  /** 金丝雀比例（未命中前缀的租户按稳定分桶命中）；缺席 = 不参与比例分流 */
+  readonly percent?: number;
   readonly description?: string;
   byId: Map<string, AgentEntry>;
   intent: IntentPrompt | undefined;
@@ -117,6 +119,21 @@ export interface RegistryOptions {
   sinks?: TraceSink[];
   /** 覆盖模型客户端（零 key 验证）；`label` 是 agent id，便于在回答里认出谁答的 */
   clientFactory?: (agentId: string) => import('@migor/agentia').ModelClient | undefined;
+}
+
+/**
+ * 租户名的稳定桶（0–99）：FNV-1a 32 位取模。
+ *
+ * 金丝雀分流必须**按租户确定**而不是按请求随机：同一会话在两版之间抖动会让指标
+ * 无法归因（一次对话前半段旧版、后半段新版）。同一租户永远落在同一桶。
+ */
+export function variantBucket(tenant: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < tenant.length; i++) {
+    h ^= tenant.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) % 100;
 }
 
 export class RegistryError extends Error {
@@ -223,11 +240,17 @@ export class Registry {
   }
 
   /** 变体的元信息（不含提示词表）：`/admin/prompts` 用它说明「谁走这个变体」 */
-  variantMeta(name: string): { name: string; tenants: string[]; description?: string } {
+  variantMeta(name: string): {
+    name: string;
+    tenants: string[];
+    percent?: number;
+    description?: string;
+  } {
     const t = this.#requireVariant(name);
     return {
       name: t.name,
       tenants: [...t.tenants],
+      ...(t.percent !== undefined ? { percent: t.percent } : {}),
       ...(t.description !== undefined ? { description: t.description } : {}),
     };
   }
@@ -242,6 +265,14 @@ export class Registry {
     if (tenant === undefined) return undefined;
     for (const t of this.#variants.values()) {
       if (t.tenants.some((p) => tenant.startsWith(p))) return t.name;
+    }
+    // 金丝雀：没命中任何前缀的租户按租户名稳定分桶（同一租户永远同一桶），
+    // 各变体按配置顺序占 [0, p1) / [p1, p1+p2) … 的区间；剩下的是已发布那份
+    let cursor = 0;
+    for (const t of this.#variants.values()) {
+      if (t.percent === undefined) continue;
+      cursor += t.percent;
+      if (variantBucket(tenant) < cursor) return t.name;
     }
     return undefined;
   }
@@ -314,7 +345,8 @@ export class Registry {
     for (const [name, cfg] of Object.entries(this.#opts.config.variants ?? {})) {
       out.set(name, {
         name,
-        tenants: cfg.tenants,
+        tenants: cfg.tenants ?? [],
+        ...(cfg.percent !== undefined ? { percent: cfg.percent } : {}),
         ...(cfg.description !== undefined ? { description: cfg.description } : {}),
         byId: this.#buildEntries(configured, name),
         intent: this.#loadIntentPrompt(name),

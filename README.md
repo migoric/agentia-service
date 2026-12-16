@@ -212,6 +212,10 @@ RSI（`agentia-harness`）要验一个候选提示词，而线上只有一个实
   所以「这一轮只改一个 agent」不需要复制整个提示词集。
 - 候选从网线进来：`PUT /admin/prompts/report?variant=shadow`；
   一次 `GET /admin/prompts` 会同时报出两套 digest（判「线上没变、影子是候选」就靠它）。
+- **按比例放量（金丝雀）**：`variants.<name>.percent`（1–100 整数）让没命中 `tenants` 前缀的租户
+  按 `FNV-1a(tenant) % 100` 稳定分桶（`variantBucket`），按配置顺序占区间（例如 `shadow: 10` 则
+  `0–9` 走它、其余仍走已发布）：同一租户每次请求都落同一槽，不会每个请求掷硬币。`tenants` 与
+  `percent` 至少给一个；前缀命中优先于比例；各变体 `percent` 之和 ≤ 100，否则启动期报配置错。
 - 前缀重叠、空前缀、保留名 `published` 在**启动期**就报配置错 —— 前缀写错会把线上
   悄悄切到候选上，那是这个功能唯一能捅出的事故。
 
@@ -245,7 +249,7 @@ src/
 prompts/           report.md / billing.md / router.md（可热更）
 deploy/            Dockerfile、compose、容器内 service.json
 docs/              a2a.md（协议细节）、decisions.md（ADR + 验证记录）
-tests/             29 个文件 / 155 个用例，全部真端口 + 真 HTTP
+tests/             30 个文件 / 162 个用例，全部真端口 + 真 HTTP
 ```
 
 ## 部署
@@ -268,7 +272,7 @@ POSTGRES_PASSWORD=... AGENTIA_API_KEY=... ANTHROPIC_API_KEY=... \
 ```bash
 npm run bump minor        # 0.2.0 → 0.3.0，同时把 CHANGELOG 的 [Unreleased] 落成版本节
 # 补 CHANGELOG 正文
-npm run check             # typecheck + lint + 155 个用例 + build（CI 同口径）
+npm run check             # typecheck + lint + 162 个用例 + build（CI 同口径）
 git commit -am 'chore(release): 0.3.0'
 git tag -a v0.3.0 -F /tmp/tag-msg.txt    # 用 -F 文件，避免反引号被 shell 吃掉
 git push origin main v0.3.0
@@ -297,7 +301,7 @@ CHANGELOG 最新节是否对得上。这三条错位的共同点是**发出去�
 ```bash
 npm run dev       # tsx watch，改文件即重启
 npm run check     # typecheck + lint + test + build（CI 口径，提交前跑这个）
-npm test          # 155 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
+npm test          # 162 个用例，全部真端口 + 真 HTTP（数字由 tests/scoreboard.test.ts 现场复算守着）
 npm run lint:fix  # biome 自动修
 ```
 
