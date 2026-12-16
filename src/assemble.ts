@@ -30,6 +30,32 @@ import type { Stores } from './store/index.js';
 import { createStores } from './store/index.js';
 import { makeApprovalActor, makeAuthorizeTask, makeResolveRunOptions } from './tenant/resolve.js';
 
+/**
+ * 解析 `OTEL_EXPORTER_OTLP_HEADERS`（OTel 规范：`key=value,key2=value2`，值可 URL 编码）。
+ *
+ * 规范里值允许 percent-encoding（常见于带空格/逗号的 token）；解码失败保留原样 ——
+ * 一个坏 header 只该导致那一条不被识别，不该让整个导出器起不来。
+ */
+export function parseOtlpHeaders(raw: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (raw === undefined) return out;
+  for (const part of raw.split(',')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const rawVal = part.slice(eq + 1).trim();
+    if (key === '' || rawVal === '') continue;
+    let val = rawVal;
+    try {
+      val = decodeURIComponent(rawVal);
+    } catch {
+      // 非法 percent-encoding：保留原值
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
 export interface AssembleOptions {
   config: ServiceConfig;
   /** 起假 Anthropic 端点并把 env 指过去（零 key 跑通整条链路） */
@@ -115,7 +141,15 @@ export async function assembleService(opts: AssembleOptions): Promise<Assembled>
   // 端点走标准 env，缺省不开；导出失败由引擎的 flushSinks 吞掉，不击穿业务。
   const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
   if (otlpEndpoint !== undefined && otlpEndpoint !== '') {
-    sinks.push(createOtlpExporter({ endpoint: otlpEndpoint }));
+    // 鉴权走标准 `OTEL_EXPORTER_OTLP_HEADERS`（`k=v,k2=v2`）：harness 的 `/v1/traces`
+    // 走控制面鉴权，没有它就只能裸奔或永远 401。空/坏项跳过，观测失败不击穿业务
+    const headers = parseOtlpHeaders(process.env.OTEL_EXPORTER_OTLP_HEADERS);
+    sinks.push(
+      createOtlpExporter({
+        endpoint: otlpEndpoint,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      }),
+    );
   }
 
   // 假模型必须在建 registry 之前：client 是在 createApp / new AsyncRunner 时
